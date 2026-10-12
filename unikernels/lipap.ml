@@ -48,6 +48,7 @@ type cfg = {
   ; to_arc: Ipaddr.t
   ; to_dkim: Ipaddr.t
   ; admin: (Emile.local option * Colombe.Forward_path.t) option
+  ; outgoing: Ptt.resolver
 }
 
 let is_us domain info = Colombe.Domain.equal domain info.Ptt.domain
@@ -277,7 +278,7 @@ end
 let resolver_according_to_peer ~cfg static flow =
   let _, (peer, _) = Mnet.TCP.peers flow in
   match cfg.forward peer with
-  | true -> resolver_from_dns cfg.dns
+  | true -> cfg.outgoing
   | false ->
       let gethostbyname ipaddrs _ = Result.ok ipaddrs
       and getmxbyname _ mail_exchange =
@@ -357,7 +358,24 @@ let expired certs =
 
 let not_expired = Fun.negate expired
 
-let server ~cfg ~info tcp dns_key ~hostname ~key_seed (dns_ip, dns_port) =
+let certificate tcp ~hostname ~key_seed = function
+  | `Self_signed ->
+      let seed = Base64.encode_string ~pad:true key_seed in
+      let* cert, key, _ = CA.make (Domain_name.to_string hostname) ~seed in
+      Ok ([ cert ], key)
+  | `Dns (dns_key, (dns_ip, dns_port)) ->
+      let result =
+        Cert.retrieve_certificate tcp dns_key ~hostname ~key_seed dns_ip
+          dns_port
+      in
+      begin match result with
+      | Ok _ as value -> value
+      | Error (`Msg msg) ->
+          error_msgf "Impossible to retrieve TLS certificate: %s" msg
+      | Error _ -> error_msgf "Impossible to retrieve TLS certificate"
+      end
+
+let server ~cfg ~info tcp ~hostname ~key_seed mode =
   (* This code is primarily used to request and obtain a TLS certificate from
      our primary DNS server. It manages the certificate’s expiry. Client
      management is never interrupted, even during a renegotiation. We allow five
@@ -378,12 +396,8 @@ let server ~cfg ~info tcp dns_key ~hostname ~key_seed (dns_ip, dns_port) =
     filler ()
   in
   let rec go orphans =
-    match
-      Cert.retrieve_certificate tcp dns_key ~hostname ~key_seed dns_ip dns_port
-    with
-    | Error (`Msg msg) ->
-        Fmt.failwith "Impossible to retrieve TLS certificate: %s" msg
-    | Error _ -> Fmt.failwith "Impossible to retrieve TLS certificate"
+    match certificate tcp ~hostname ~key_seed mode with
+    | Error (`Msg msg) -> Fmt.failwith "%s" msg
     | Ok (certs, key) ->
         let not_after = snd (X509.Certificate.validity (List.hd certs)) in
         Logs.info (fun m ->
@@ -511,8 +525,9 @@ let temp ~info client resolver fs bounces =
     Jsont_bytesrw.decode_string json contents |> Result.map_error msg
   else Ok (Temp.create ~info ~store client resolver fs action bounces)
 
-let run _ stack info nameservers forward_granted_for to_arc to_dkim cert admin =
-  let hostname, cert_dns, dns_key, key_seed = cert in
+let run _ stack info nameservers forward_granted_for to_arc to_dkim cert admin
+    forward_to =
+  let hostname, mode, key_seed = cert in
   let devices =
     let open Mkernel in
     [ rng; stack; fat ~name:"lipap" ]
@@ -549,9 +564,14 @@ let run _ stack info nameservers forward_granted_for to_arc to_dkim cert admin =
     let fn = Ipaddr.Prefix.mem ipaddr in
     List.exists fn forward_granted_for
   in
+  let outgoing =
+    match forward_to with
+    | Some ipaddr -> static ipaddr
+    | None -> resolver_from_dns dns
+  in
   let bounces = bounces fs |> msg_to_failure in
   let temp, tempd =
-    let resolver = resolver_from_dns dns in
+    let resolver = outgoing in
     let temp = temp ~info:(snd info) client resolver fs bounces in
     let temp = msg_to_failure temp in
     let tempd = Miou.async @@ fun () -> Temp.launch temp in
@@ -570,6 +590,7 @@ let run _ stack info nameservers forward_granted_for to_arc to_dkim cert admin =
     ; to_arc
     ; to_dkim
     ; admin
+    ; outgoing
     }
   in
   (* NOTE(dinosaure): we must create a [cfg] with an empty [lists]. It's a
@@ -589,7 +610,7 @@ let run _ stack info nameservers forward_granted_for to_arc to_dkim cert admin =
         S.empty
   in
   cfg.lists <- lists;
-  server ~cfg ~info tcp dns_key ~hostname ~key_seed cert_dns
+  server ~cfg ~info tcp ~hostname ~key_seed mode
 
 open Cmdliner
 
@@ -706,12 +727,15 @@ let forward_granted_for =
 let docs_cert = "TLS CERTIFICATE"
 
 let cert_dns =
-  let doc = "Address of the DNS server for certificate retrieval." in
+  let doc =
+    "Address of the DNS server for certificate retrieval. If it is not \
+     specified, a self-signed certificate is used."
+  in
   let parser str = Ipaddr.with_port_of_string ~default:53 str in
   let pp ppf (ip, port) = Fmt.pf ppf "%a:%d" Ipaddr.pp ip port in
   let addr = Arg.conv (parser, pp) in
   let open Arg in
-  required
+  value
   & opt (some addr) None
   & info [ "cert-dns" ] ~doc ~docs:docs_cert ~docv:"IPADDR:PORT"
 
@@ -721,7 +745,7 @@ let cert_dns_key =
   let pp = Fmt.using Dns.Dnskey.name_key_to_string Fmt.string in
   let key = Arg.conv (parser, pp) in
   let open Arg in
-  required
+  value
   & opt (some key) None
   & info [ "cert-dns-key" ] ~doc ~docs:docs_cert ~docv:"NAME:ALGORITHM:DATA"
 
@@ -747,7 +771,10 @@ let setup_cert (sinfo, _) cert_dns dns_key seed =
         error_msgf "Impossible to launch a SMTP server with such domain: %a"
           Colombe.Domain.pp sinfo.Ptt.domain
   in
-  Ok (hostname, cert_dns, dns_key, seed)
+  match (cert_dns, dns_key) with
+  | None, _ -> Ok (hostname, `Self_signed, seed)
+  | Some _, None -> error_msgf "--cert-dns requires --cert-dns-key"
+  | Some dns, Some key -> Ok (hostname, `Dns (key, dns), seed)
 
 let setup_cert =
   let open Term in
@@ -797,6 +824,15 @@ let admin =
   let open Arg in
   value & opt (some admin) None & info [ "admin" ] ~doc ~docv:"[LOCAL:]EMAIL"
 
+let forward_to =
+  let doc =
+    "Delivers all outgoing emails to the given IP address instead of the mail \
+     exchange servers of the recipients."
+  in
+  let ipaddr = Arg.conv (Ipaddr.of_string, Ipaddr.pp) in
+  let open Arg in
+  value & opt (some ipaddr) None & info [ "forward-to" ] ~doc ~docv:"IPADDR"
+
 let term =
   let open Term in
   const run
@@ -809,6 +845,7 @@ let term =
   $ submission_destination
   $ setup_cert
   $ admin
+  $ forward_to
 
 let cmd =
   let info = Cmd.info "lipap" ~doc:"Mailing list manager unikernel" in
