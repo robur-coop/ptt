@@ -24,6 +24,21 @@ let pp_error ppf = function
   | #Dns_tsig.e as e -> Dns_tsig.pp_e ppf e
   | #Dns.Packet.mismatch as m -> Dns.Packet.pp_mismatch ppf m
 
+let encode_and_sign ~proto pkt now key keyname =
+  let data, _ = Dns.Packet.encode proto pkt in
+  match Dns.Tsig.dnskey_to_tsig_algo key with
+  | Error _ -> Error (`Key_algorithm key)
+  | Ok algorithm -> begin
+      let original_id = fst pkt.Dns.Packet.header in
+      match Dns.Tsig.tsig ~algorithm ~original_id ~signed:now () with
+      | None -> Error `Tsig_creation
+      | Some tsig -> (
+          let keyname = Domain_name.raw keyname in
+          match Dns_tsig.sign keyname ~key tsig pkt data with
+          | None -> Error `Sign
+          | Some r -> Ok r)
+    end
+
 let verify dns dkim dk =
   let* domain_name = Dkim.Verify.domain_key dkim in
   match Mnet_dns.get_resource_record dns Dns.Rr_map.Txt domain_name with
@@ -56,8 +71,7 @@ let domain_keys tcp dns_server (dns_key_name, dns_key) domain_name =
   let pkt = Dns.Packet.create (uid, flags) question `Axfr_request in
   let proto = `Tcp in
   let* data, mac =
-    Dns_tsig.encode_and_sign ~proto pkt (Mirage_ptime.now ()) dns_key
-      dns_key_name
+    encode_and_sign ~proto pkt (Mirage_ptime.now ()) dns_key dns_key_name
     |> Result.map_error @@ function #Dns_tsig.s as err -> err
   in
   let kind = Mnet.TCP.buffer ~limit:None 0x80 in
@@ -139,8 +153,7 @@ let update tcp dns_server (dns_key_name, dns_key) dkim ~with_version dk =
   let pkt = Dns.Packet.create (uid, flags) zone (`Update value) in
   let proto = `Tcp in
   let* data, mac =
-    Dns_tsig.encode_and_sign ~proto pkt (Mirage_ptime.now ()) dns_key
-      dns_key_name
+    encode_and_sign ~proto pkt (Mirage_ptime.now ()) dns_key dns_key_name
     |> Result.map_error @@ function #Dns_tsig.s as err -> err
   in
   let len = Bytes.create 2 in
