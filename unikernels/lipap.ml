@@ -16,6 +16,7 @@ let ( let* ) = Result.bind
 let msgf fmt = Fmt.kstr (fun msg -> `Msg msg) fmt
 let msg str = `Msg str
 let msg_to_failure = function Ok v -> v | Error (`Msg msg) -> failwith msg
+let error_msgf fmt = Fmt.kstr (fun msg -> Error (`Msg msg)) fmt
 
 let msg_to_log ~msg:head = function
   | Ok v -> v
@@ -749,7 +750,7 @@ let cert_dns_key =
   & opt (some key) None
   & info [ "cert-dns-key" ] ~doc ~docs:docs_cert ~docv:"NAME:ALGORITHM:DATA"
 
-let cert_seed =
+let cert_key_seed =
   let doc = "Seed for generating the CSR private key (base64-encoded)." in
   let parser str = Base64.decode str in
   let pp ppf str = Fmt.string ppf (Base64.encode_exn ~pad:true str) in
@@ -757,7 +758,7 @@ let cert_seed =
   let open Arg in
   required
   & opt (some seed) None
-  & info [ "cert-seed" ] ~doc ~docs:docs_cert ~docv:"SEED"
+  & info [ "cert-key-seed" ] ~doc ~docs:docs_cert ~docv:"SEED"
 
 let setup_cert (sinfo, _) cert_dns dns_key seed =
   let* hostname =
@@ -778,10 +779,12 @@ let setup_cert (sinfo, _) cert_dns dns_key seed =
 
 let setup_cert =
   let open Term in
-  let term =
-    const setup_cert $ Ptt_cli.term_info $ cert_dns $ cert_dns_key $ cert_seed
-  in
-  term_result term
+  const setup_cert
+  $ Ptt_cli.term_info
+  $ cert_dns
+  $ cert_dns_key
+  $ cert_key_seed
+  |> term_result
 
 let admin =
   let parser str =
