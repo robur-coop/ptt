@@ -128,8 +128,6 @@ type value = {
   ; contents: Bstr.t
 }
 
-let new_line = "\r\n"
-
 let handler pool ~info:(sinfo, cinfo) client _dns resolver fd t =
   Cattery.use pool @@ fun v ->
   let _, (peer, port) = Mnet.TCP.peers fd in
@@ -200,6 +198,7 @@ let handler pool ~info:(sinfo, cinfo) client _dns resolver fd t =
           let from = from_bstr bstr in
           let stream = Flux.Stream.from from in
           let* set = Flux.Stream.into into stream in
+          let new_line = "\r\n" in
           let str = Prettym.to_string ~new_line Arc.Encoder.stamp set in
           Ok str
         in
@@ -245,6 +244,7 @@ let handler pool ~info:(sinfo, cinfo) client _dns resolver fd t =
             let bbh = Dkim.signature_and_hash dkim in
             let bbh = (bbh :> string * Dkim.hash_value) in
             let dkim = Dkim.with_signature_and_hash dkim bbh in
+            let new_line = "\r\n" in
             let str = Prettym.to_string ~new_line Dkim.Encoder.as_field dkim in
             let s0 = Flux.Stream.from (Flux.Source.list [ str ]) in
             let s1 = Flux.Stream.from (from_bstr bstr) in
@@ -273,12 +273,6 @@ let handler pool ~info:(sinfo, cinfo) client _dns resolver fd t =
   let () = Miou.await_exn prm1 in
   Mnet.TCP.close fd
 
-(* NOTE(dinosaure): the milter variant of [handler]. The protocol underneath
-   changes (SMTP relay -> milter), but the signing pipeline is identical: we
-   consume the message streamed into [q] with our DKIM signer and, instead of
-   re-sending the email via [Facteur.sendmail], we hand the computed
-   [DKIM-Signature] field back to Postfix through [oc] as a milter
-   modification. Only DKIM is supported in this mode. *)
 let milter_handler pool ~info:(sinfo, _cinfo) flow t =
   Cattery.use pool @@ fun v ->
   let _, (peer, port) = Mnet.TCP.peers flow in
@@ -319,11 +313,23 @@ let milter_handler pool ~info:(sinfo, _cinfo) flow t =
             let bbh = Dkim.signature_and_hash dkim in
             let bbh = (bbh :> string * Dkim.hash_value) in
             let dkim = Dkim.with_signature_and_hash dkim bbh in
+            (* NOTE(dinosaure): this is the big diff between our [handler] and
+               our [milter_handler]. We must serialize with ['\n'] as the
+               newline (instead of ["\r\n"]) and we also must use
+               [Dkim.Encoder.as_field] (as we do on our [handler]) but we also
+               need to extract/split the value without ["DKIM-Signature:"] and
+               pass it through the milter protocol. The rest of the code is
+               really like [handler] otherwise. *)
+            let encoder = Dkim.Encoder.as_field in
+            let new_line = "\n" in
+            let value = Prettym.to_string ~new_line encoder dkim in
+            let prefix = "DKIM-Signature:" in
             let value =
-              Prettym.to_string ~new_line Dkim.Encoder.dkim_signature dkim
+              if String.starts_with ~prefix value then
+                let len = String.length prefix in
+                String.sub value len (String.length value - len)
+              else value
             in
-            (* A milter header value carries no field name and no trailing
-               newline; internal folding (CRLF + WSP) is preserved by the MTA. *)
             let value = String.trim value in
             let add = `Add_header ("DKIM-Signature", value) in
             ignore (Miou.Computation.try_return oc add)
@@ -865,16 +871,42 @@ type key =
   | `ED25519 of Mirage_crypto_ec.Ed25519.priv ]
 
 let private_key =
-  let doc = "The private key used to sign emails." in
+  let doc =
+    "The private key used to sign emails (a $(i,base64) encoded DER value, \
+     PKCS#8 or PKCS#1 for RSA keys)."
+  in
+  let pkcs1 der =
+    let b64 = Base64.encode_string ~pad:true der in
+    let rec lines acc off =
+      if off >= String.length b64 then List.rev acc
+      else
+        let len = Int.min 64 (String.length b64 - off) in
+        lines (String.sub b64 off len :: acc) (off + len)
+    in
+    let pem =
+      String.concat "\n"
+        (("-----BEGIN RSA PRIVATE KEY-----" :: lines [] 0)
+        @ [ "-----END RSA PRIVATE KEY-----"; "" ])
+    in
+    X509.Private_key.decode_pem pem
+  in
   let parser str =
-    let* key = Base64.decode ~pad:true str in
-    match X509.Private_key.decode_der key with
+    let* der = Base64.decode ~pad:true str in
+    let key =
+      match X509.Private_key.decode_der der with
+      | Ok _ as value -> value
+      | Error _ as err ->
+          begin match pkcs1 der with Ok _ as value -> value | Error _ -> err
+          end
+    in
+    match key with
     | Ok #key as value -> value
     | Ok _ -> error_msgf "We only support RSA/ED25519 keys"
     | Error _ as err -> err
   in
   let pp ppf (key : key) =
-    Fmt.string ppf (X509.Private_key.encode_der (key :> X509.Private_key.t))
+    let der = X509.Private_key.encode_der (key :> X509.Private_key.t) in
+    Fmt.string ppf (Base64.encode_string ~pad:true der)
   in
   let key = Arg.conv (parser, pp) in
   let open Arg in
