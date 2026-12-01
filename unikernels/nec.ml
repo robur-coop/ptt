@@ -865,16 +865,42 @@ type key =
   | `ED25519 of Mirage_crypto_ec.Ed25519.priv ]
 
 let private_key =
-  let doc = "The private key used to sign emails." in
+  let doc =
+    "The private key used to sign emails (a $(i,base64) encoded DER value, \
+     PKCS#8 or PKCS#1 for RSA keys)."
+  in
+  let pkcs1 der =
+    let b64 = Base64.encode_string ~pad:true der in
+    let rec lines acc off =
+      if off >= String.length b64 then List.rev acc
+      else
+        let len = Int.min 64 (String.length b64 - off) in
+        lines (String.sub b64 off len :: acc) (off + len)
+    in
+    let pem =
+      String.concat "\n"
+        (("-----BEGIN RSA PRIVATE KEY-----" :: lines [] 0)
+        @ [ "-----END RSA PRIVATE KEY-----"; "" ])
+    in
+    X509.Private_key.decode_pem pem
+  in
   let parser str =
-    let* key = Base64.decode ~pad:true str in
-    match X509.Private_key.decode_der key with
+    let* der = Base64.decode ~pad:true str in
+    let key =
+      match X509.Private_key.decode_der der with
+      | Ok _ as value -> value
+      | Error _ as err ->
+          begin match pkcs1 der with Ok _ as value -> value | Error _ -> err
+          end
+    in
+    match key with
     | Ok #key as value -> value
     | Ok _ -> error_msgf "We only support RSA/ED25519 keys"
     | Error _ as err -> err
   in
   let pp ppf (key : key) =
-    Fmt.string ppf (X509.Private_key.encode_der (key :> X509.Private_key.t))
+    let der = X509.Private_key.encode_der (key :> X509.Private_key.t) in
+    Fmt.string ppf (Base64.encode_string ~pad:true der)
   in
   let key = Arg.conv (parser, pp) in
   let open Arg in
