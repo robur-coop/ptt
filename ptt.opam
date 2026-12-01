@@ -29,6 +29,7 @@ depends: [
   "re"
   "uuidm"
   "kdf"
+  "gmp"
   "ohex"
   "eqaf"
   "jsont"
