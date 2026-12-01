@@ -2,8 +2,8 @@ _mfetch:
 	@echo " INFER"
 	unic infer -r . -x _build -x vendors -x bin -x test -x install.ml \
 		--prefer digestif.c --prefer colombe \
-                --prefer mirage-ptime.solo5 --prefer mrmime \
-		--prefer cmdliner \
+		--prefer mirage-ptime.solo5 --prefer mrmime \
+		--prefer cmdliner --prefer dmarc \
 		-o _mfetch
 
 vendors: _mfetch
@@ -46,6 +46,24 @@ nec.hvt: nec.hvt.target
 	@echo " STRIP nec.hvt"
 	@strip $@
 
+elit.hvt.target: | vendors
+	@rm -f ./unikernels/elit.exe
+	@rm -f ./unikernels/manifest.o
+	@rm -f ./unikernels/manifest.c
+	@echo " DESCR elit.exe"
+	@dune describe location \
+		--context solo5 --no-print-directory --root . --display=quiet \
+		./unikernels/elit.exe 1> $@ 2>&1
+	@echo " BUILD elit.exe"
+	@dune build --root . --profile=release ./unikernels/elit.exe
+
+elit.hvt: elit.hvt.target
+	@echo " COPY elit.hvt: $(cat elit.hvt.target)"
+	@cp $(file < elit.hvt.target) $@
+	@chmod +w $@
+	@echo " STRIP elit.hvt"
+	@strip $@
+
 ptt.target: | vendors
 	@rm -f ./bin/ptt.exe
 	@echo " DESCR ptt.exe"
@@ -63,7 +81,19 @@ ptt.install: lipap.hvt nec.hvt ptt
 	@echo " GEN ptt.install"
 	@ocaml install.ml > $@
 
+lipap.install: lipap.hvt
+	@echo " GEN lipap.install"
+	@ocaml install.ml lipap > $@
+
+nec.install: nec.hvt
+	@echo " GEN nec.install"
+	@ocaml install.ml nec > $@
+
 all: ptt.install | vendors
+
+lipap: lipap.install | vendors
+
+nec: nec.install | vendors
 
 .PHONY: clean
 clean:
@@ -72,6 +102,8 @@ clean:
 	rm -f lipap.hvt
 	rm -f nec.hvt.target
 	rm -f nec.hvt
+	rm -f elit.hvt.target
+	rm -f elit.hvt
 	rm -f ptt.target
 	rm -f ptt
 	rm -f ptt.install
