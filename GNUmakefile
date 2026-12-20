@@ -28,6 +28,10 @@ lipap.hvt: lipap.hvt.target
 	@echo " STRIP lipap.hvt"
 	@strip $@
 
+lipap.hvt.debug: lipap.hvt.target
+	@echo " COPY lipap.hvt: $(cat lipap.hvt.target)"
+	@cp $(file < lipap.hvt.target) $@
+
 nec.hvt.target: | vendors
 	@rm -f ./unikernels/nec.exe
 	@rm -f ./unikernels/manifest.o
@@ -46,23 +50,9 @@ nec.hvt: nec.hvt.target
 	@echo " STRIP nec.hvt"
 	@strip $@
 
-elit.hvt.target: | vendors
-	@rm -f ./unikernels/elit.exe
-	@rm -f ./unikernels/manifest.o
-	@rm -f ./unikernels/manifest.c
-	@echo " DESCR elit.exe"
-	@dune describe location \
-		--context solo5 --no-print-directory --root . --display=quiet \
-		./unikernels/elit.exe 1> $@ 2>&1
-	@echo " BUILD elit.exe"
-	@dune build --root . --profile=release ./unikernels/elit.exe
-
-elit.hvt: elit.hvt.target
-	@echo " COPY elit.hvt: $(cat elit.hvt.target)"
-	@cp $(file < elit.hvt.target) $@
-	@chmod +w $@
-	@echo " STRIP elit.hvt"
-	@strip $@
+nec.hvt.debug: nec.hvt.target
+	@echo " COPY nec.hvt: $(cat nec.hvt.target)"
+	@cp $(file < nec.hvt.target) $@
 
 ptt.target: | vendors
 	@rm -f ./bin/ptt.exe
@@ -81,11 +71,11 @@ ptt.install: lipap.hvt nec.hvt ptt
 	@echo " GEN ptt.install"
 	@ocaml install.ml > $@
 
-lipap.install: lipap.hvt
+lipap.install: lipap.hvt lipap.hvt.debug
 	@echo " GEN lipap.install"
 	@ocaml install.ml lipap > $@
 
-nec.install: nec.hvt
+nec.install: nec.hvt nec.hvt.debug
 	@echo " GEN nec.install"
 	@ocaml install.ml nec > $@
 
@@ -102,8 +92,6 @@ clean:
 	rm -f lipap.hvt
 	rm -f nec.hvt.target
 	rm -f nec.hvt
-	rm -f elit.hvt.target
-	rm -f elit.hvt
 	rm -f ptt.target
 	rm -f ptt
 	rm -f ptt.install
