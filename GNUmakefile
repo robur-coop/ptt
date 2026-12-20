@@ -67,7 +67,7 @@ ptt: ptt.target
 	@echo " COPY ptt.exe: $(cat ptt.target)"
 	@cp $(file < ptt.target) $@
 
-ptt.install: lipap.hvt nec.hvt ptt
+ptt.install: lipap.hvt lipap.hvt.debug nec.hvt nec.hvt.debug ptt
 	@echo " GEN ptt.install"
 	@ocaml install.ml > $@
 
