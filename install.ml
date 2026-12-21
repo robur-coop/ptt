@@ -4,7 +4,6 @@ let install =
   "nec.hvt.debug" {"../nec.hvt.debug"}
   "lipap.hvt"
   "lipap.hvt.debug" {"../lipap.hvt.debug"}
-  "elit.hvt"
   "ptt" {"ptt"}
 ]
 |text}
