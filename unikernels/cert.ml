@@ -13,6 +13,11 @@ type error =
   | `Tsig of Dns_tsig.e
   | `Unexpected_reply of Dns.Packet.reply ]
 
+let pp_error ppf : error -> unit = function
+  | `Msg msg -> Fmt.string ppf msg
+  | `Tsig err -> Dns_tsig.pp_e ppf err
+  | #Dns_certify.q_err as err -> Dns_certify.pp_q_err ppf err
+
 let send flow answer =
   let _, (dst, port) = Mnet.TCP.peers flow in
   try
@@ -43,7 +48,8 @@ let now = Mirage_ptime.now
 let _2s = 2_000_000_000
 
 let nsupdate_csr flow host keyname zone dnskey csr =
-  let* out, fn = Dns_certify.nsupdate gen now ~host ~keyname ~zone dnskey csr in
+  let z len = String.make len '\000' in
+  let* out, fn = Dns_certify.nsupdate z now ~host ~keyname ~zone dnskey csr in
   let* () = send flow out in
   let* data = recv flow in
   fn data
