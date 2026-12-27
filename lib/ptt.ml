@@ -89,13 +89,36 @@ let pp_user's_error ppf = function
 
 type oc = [ `Ok | user's_error ] Miou.Computation.t
 
-let merge result user's_result =
-  match (result, user's_result) with
-  | Error `Too_big_data, _ -> `Too_big_data
-  | Error `Not_enough_memory, _ -> `Not_enough_memory
-  | Error `End_of_input, _ -> `Aborted
-  | Error _, _ -> `Requested_action_not_taken `Temporary
-  | Ok (), user's_result -> user's_result
+exception Aborted
+
+let aborted =
+  let bt = Printexc.get_callstack 0 in
+  (Aborted, bt)
+
+let receive ~size:limit recv (oc : oc) q =
+  let abort reply =
+    ignore (Miou.Computation.try_cancel oc aborted);
+    Flux.Bqueue.close q;
+    reply
+  in
+  let rec go size =
+    if size > limit then abort `Too_big_data
+    else
+      match recv () with
+      | Ok "." ->
+          Flux.Bqueue.close q;
+          Miou.Computation.await_exn oc
+      | Ok line ->
+          let len = String.length line in
+          let line =
+            if len > 1 && line.[0] = '.' then String.sub line 1 (len - 1)
+            else line
+          in
+          Flux.Bqueue.put q (line ^ "\r\n");
+          go (size + String.length line + 2)
+      | Error _ -> abort `Aborted
+  in
+  go 0
 
 exception Extension_is_not_available of Colombe.Forward_path.t
 exception Invalid_recipients of Colombe.Forward_path.t
@@ -231,35 +254,9 @@ module Relay = struct
         assert (Miou.Computation.try_return ic m);
         let t = SMTP.m_mail ctx in
         let* () = run Msendmail.tcp flow t in
-        (* TODO(dinosaure): can we replace [go] by a source which gives to us
-           lines and transmit everything to a sink given by the user?
-           [Flux.Flow.take] can be our limit and what happened when we reach
-           it? Perhaps it is not so interesting to abstract all this. *)
-        let rec go size =
-          if size > info.size then begin
-            Flux.Bqueue.close q; Error `Too_big_data
-          end
-          else
-            let t = SMTP.(Monad.recv ctx Value.Payload) in
-            let result = run Msendmail.tcp flow t in
-            match result with
-            | Ok "." -> Flux.Bqueue.close q; Ok ()
-            | Ok line when String.length line > 1 && line.[0] = '.' ->
-                let len = String.length line in
-                Flux.Bqueue.put q (String.sub line 1 (len - 1) ^ "\r\n");
-                go (size + len + 1)
-            | Error err ->
-                Log.err (fun m -> m "Unexpected error: %a" pp_error err);
-                Flux.Bqueue.close q;
-                Error err
-            | Ok line ->
-                let len = String.length line in
-                Flux.Bqueue.put q (line ^ "\r\n");
-                go (size + len + 2)
-        in
-        let relay's_result = go 0 in
-        let user's_result = Miou.Computation.await_exn oc in
-        let v = merge relay's_result user's_result in
+        let payload = SMTP.(Monad.recv ctx Value.Payload) in
+        let recv () = run Msendmail.tcp flow payload in
+        let v = receive ~size:info.size recv oc q in
         let t = SMTP.m_end v ctx in
         let* `Quit = run Msendmail.tcp flow t in
         let* () = properly_close_starttls ctx flow in
@@ -357,29 +354,6 @@ module Submission = struct
               let* () = run Msendmail.tls flow t in
               Ok (`Authenticated (domain_from, username))
             else bad_authentication ctx ~domain_from ms flow k
-      (*
-        | username, true ->
-            let msg = [ "Accepted, buddy!" ] in
-            let t = SSMTP.(Monad.send ctx Value.PP_235 msg) in
-            let* () = run Msendmail.tls flow t in
-            Ok (`Authenticated (domain_from, username))
-        | _, false -> begin
-            let t =
-              let open SSMTP in
-              let open Monad in
-              let msg = [ "Bad authentication, buddy!" ] in
-              let* () = send ctx Value.PN_535 msg in
-              m_submission ctx ~domain_from ms
-            in
-            let* operation = run Msendmail.tls flow t in
-            match operation with
-            | `Quit -> Ok `Quit
-            | `Authentication (domain_from, mechanism) ->
-                go (retries - 1) ~domain_from mechanism
-            | `Authentication_with_payload (domain_from, mechanism, payload) ->
-                go (retries - 1) ~domain_from ~payload mechanism
-          end
-*)
     in
     let t = SSMTP.m_submission_init ctx info ms in
     let* operation = run Msendmail.tls flow t in
@@ -404,27 +378,9 @@ module Submission = struct
             assert (Miou.Computation.try_return ic (username, m));
             let t = SSMTP.m_mail ctx in
             let* () = run Msendmail.tls flow t in
-            let rec go size =
-              if size > info.size then begin
-                Flux.Bqueue.close q; Error `Too_big_data
-              end
-              else
-                let t = SSMTP.(Monad.recv ctx Value.Payload) in
-                let result = run Msendmail.tls flow t in
-                match result with
-                | Ok "." -> Flux.Bqueue.close q; Ok ()
-                | Ok line when String.length line > 1 && line.[0] = '.' ->
-                    let len = String.length line in
-                    Flux.Bqueue.put q (String.sub line 1 (len - 1) ^ "\r\n");
-                    go (size + len + 1)
-                | Error _ as err -> Flux.Bqueue.close q; err
-                | Ok line ->
-                    Flux.Bqueue.put q (line ^ "\r\n");
-                    go (size + String.length line + 2)
-            in
-            let relay's_result = go 0 in
-            let user's_result = Miou.Computation.await_exn oc in
-            let v = merge relay's_result user's_result in
+            let payload = SSMTP.(Monad.recv ctx Value.Payload) in
+            let recv () = run Msendmail.tls flow payload in
+            let v = receive ~size:info.size recv oc q in
             let t = SSMTP.m_end v ctx in
             let* `Quit = run Msendmail.tls flow t in
             begin match v with
