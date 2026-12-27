@@ -1011,7 +1011,7 @@ let term =
   const run
   $ Mnet_cli.setup_logs
   $ Mnet_cli.setup "service"
-  $ Ptt_cli.term_info
+  $ Unik_cli.term_info
   $ setup_nameservers
   $ destination
   $ setup_signer

@@ -703,7 +703,7 @@ let setup_cert (sinfo, _) cert_dns dns_key seed =
 let setup_cert =
   let open Term in
   const setup_cert
-  $ Ptt_cli.term_info
+  $ Unik_cli.term_info
   $ cert_dns
   $ cert_dns_key
   $ cert_key_seed
@@ -764,7 +764,7 @@ let term =
   const run
   $ Mnet_cli.setup_logs
   $ Mnet_cli.setup "service"
-  $ Ptt_cli.term_info
+  $ Unik_cli.term_info
   $ Mnet_dns_cli.setup ()
   $ forward_granted_for
   $ destination

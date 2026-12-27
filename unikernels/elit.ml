@@ -564,162 +564,206 @@ let run _ (cidrv4, gateway, ipv6) info resolver nameservers forward_granted_for
 
 open Cmdliner
 
-let output_options = "OUTPUT OPTIONS"
-let verbosity = Logs_cli.level ~docs:output_options ()
-let renderer = Fmt_cli.style_renderer ~docs:output_options ()
-
-let utf_8 =
-  let doc = "Allow binaries to emit UTF-8 characters." in
-  Arg.(value & opt bool true & info [ "with-utf-8" ] ~doc)
-
-let t0 = Mkernel.clock_monotonic ()
 let error_msgf fmt = Fmt.kstr (fun msg -> Error (`Msg msg)) fmt
-let neg fn = fun x -> not (fn x)
+let ipaddr = Arg.conv (Ipaddr.of_string, Ipaddr.pp)
 
-let reporter sources ppf =
-  let re = Option.map Re.compile sources in
-  let print src =
-    let some re = (neg List.is_empty) (Re.matches re (Logs.Src.name src)) in
-    Option.fold ~none:true ~some re
-  in
-  let report src level ~over k msgf =
-    let k _ = over (); k () in
-    let pp header _tags k ppf fmt =
-      let t1 = Mkernel.clock_monotonic () in
-      let delta = Float.of_int (t1 - t0) in
-      let delta = delta /. 1_000_000_000. in
-      Fmt.kpf k ppf
-        ("[+%a][%a]%a[%a]: " ^^ fmt ^^ "\n%!")
-        Fmt.(styled `Blue (fmt "%04.04f"))
-        delta
-        Fmt.(styled `Cyan int)
-        (Stdlib.Domain.self () :> int)
-        Logs_fmt.pp_header (level, header)
-        Fmt.(styled `Magenta string)
-        (Logs.Src.name src)
-    in
-    match (level, print src) with
-    | Logs.Debug, false -> k ()
-    | _, true | _ -> msgf @@ fun ?header ?tags fmt -> pp header tags k ppf fmt
-  in
-  { Logs.report }
-
-let regexp =
-  let parser str =
-    match Re.Pcre.re str with
-    | re -> Ok (str, `Re re)
-    | exception _ -> error_msgf "Invalid PCRegexp: %S" str
-  in
-  let pp ppf (str, _) = Fmt.string ppf str in
-  Arg.conv (parser, pp)
-
-let sources =
-  let doc = "A regexp (PCRE syntax) to identify which log we print." in
-  let open Arg in
-  value & opt_all regexp [ ("", `None) ] & info [ "l" ] ~doc ~docv:"REGEXP"
-
-let setup_sources = function
-  | [ (_, `None) ] -> None
-  | res ->
-      let res = List.map snd res in
-      let res =
-        List.fold_left
-          (fun acc -> function `Re re -> re :: acc | _ -> acc)
-          [] res
-      in
-      Some (Re.alt res)
-
-let setup_sources = Term.(const setup_sources $ sources)
-
-let setup_logs utf_8 style_renderer sources level =
-  Option.iter (Fmt.set_style_renderer Fmt.stdout) style_renderer;
-  Fmt.set_utf_8 Fmt.stdout utf_8;
-  Logs.set_level level;
-  Logs.set_reporter (reporter sources Fmt.stdout);
-  Option.is_none level
-
-let setup_logs =
-  Term.(const setup_logs $ utf_8 $ renderer $ setup_sources $ verbosity)
-
-let forward_to =
+let to_arc =
   let doc =
-    "Redirects all emails to a specific IP address (and ignores DNS \
-     resolution)."
+    "The SMTP destination (typically a nec unikernel as an ARC signer) of \
+     incoming emails which must be forwarded to real email addresses."
   in
-  let parser = Ipaddr.of_string in
-  let pp = Ipaddr.pp in
   let open Arg in
-  value
-  & opt_all (conv (parser, pp)) []
-  & info [ "forward-to" ] ~doc ~docv:"IPADDR"
+  required & opt (some ipaddr) None & info [ "to-arc" ] ~doc ~docv:"IPADDR"
 
-let setup_resolution nameservers forward_to =
-  match (nameservers, forward_to) with
-  | (_, []), [] -> `None
-  | (proto, ns), [] -> `Nameservers (proto, ns)
-  | _, forward_to -> `Static forward_to
-
-let setup_nameservers = Mnet_cli.setup_nameservers ()
-
-let setup_resolution =
-  let open Term in
-  const setup_resolution $ setup_nameservers $ forward_to
-
-let mx_destination =
+let to_dkim =
   let doc =
-    "The SMTP destination for incoming emails on $(b,*:25) whose source IP \
-     address is not one of the addresses whose emails should be forwarded."
+    "The SMTP destination (typically a nec unikernel as a DKIM signer) of \
+     emails sent by our users."
   in
-  let parser = Ipaddr.of_string and pp = Ipaddr.pp in
-  let ipaddr = Arg.conv (parser, pp) in
   let open Arg in
-  required
-  & opt (some ipaddr) None
-  & info [ "mx-destination" ] ~doc ~docv:"IPADDR"
-
-let submission_destination =
-  let doc =
-    "The SMTP destination for incoming emails on $(b,*:587) whose source IP \
-     address is not one of the addresses whose emails should be forwarded."
-  in
-  let parser = Ipaddr.of_string and pp = Ipaddr.pp in
-  let ipaddr = Arg.conv (parser, pp) in
-  let open Arg in
-  required
-  & opt (some ipaddr) None
-  & info [ "submission-destination" ] ~doc ~docv:"IPADDR"
+  required & opt (some ipaddr) None & info [ "to-dkim" ] ~doc ~docv:"IPADDR"
 
 let forward_granted_for =
-  let doc = "Client emails whose received email should only be forwarded." in
+  let doc =
+    "CIDR prefix of peers whose emails should be delivered directly to real \
+     destinations (typically the local network where our signers reside)."
+  in
   let parser = Ipaddr.Prefix.of_string and pp = Ipaddr.Prefix.pp in
   let cidr = Arg.conv (parser, pp) in
   let open Arg in
   value & opt_all cidr [] & info [ "forward-granted-for" ] ~doc ~docv:"CIDR"
 
-let with_arc =
+let submission_port =
+  let doc = "The port of the submission service (implicit TLS)." in
+  let open Arg in
+  value & opt int 465 & info [ "submission-port" ] ~doc ~docv:"PORT"
+
+let command =
   let doc =
-    "Adds an ARC-Authentication-Results field to incoming emails (so that a \
-     signer can sign the email of a new ARC set). Otherwise, adds an \
-     Authentication-Results field."
+    "The local part of the address to which users send their commands to \
+     manage their ephemeral addresses."
   in
   let open Arg in
-  value & flag & info [ "with-arc" ] ~doc
+  value & opt string "ephemeral" & info [ "command" ] ~doc ~docv:"LOCAL"
+
+let threshold =
+  let doc = "The score above which an email is considered as a spam." in
+  let open Arg in
+  value & opt float 0.9 & info [ "spam-threshold" ] ~doc ~docv:"SCORE"
+
+let docs_cert = "TLS CERTIFICATE"
+
+let cert_dns =
+  let doc =
+    "Address of the DNS server for certificate retrieval. If it is not \
+     specified, a self-signed certificate is used."
+  in
+  let parser str = Ipaddr.with_port_of_string ~default:53 str in
+  let pp ppf (ip, port) = Fmt.pf ppf "%a:%d" Ipaddr.pp ip port in
+  let addr = Arg.conv (parser, pp) in
+  let open Arg in
+  value
+  & opt (some addr) None
+  & info [ "cert-dns" ] ~doc ~docs:docs_cert ~docv:"IPADDR:PORT"
+
+let cert_dns_key =
+  let doc = "DNS TSIG key for certificate retrieval." in
+  let parser = Dns.Dnskey.name_key_of_string in
+  let pp = Fmt.using Dns.Dnskey.name_key_to_string Fmt.string in
+  let key = Arg.conv (parser, pp) in
+  let open Arg in
+  value
+  & opt (some key) None
+  & info [ "cert-dns-key" ] ~doc ~docs:docs_cert ~docv:"NAME:ALGORITHM:DATA"
+
+let cert_seed =
+  let doc =
+    "Seed for generating the private key of the certificate (base64-encoded)."
+  in
+  (* NOTE(dinosaure): [CA.make] expects the base64-encoded seed, we just check
+     that the given seed is valid. *)
+  let parser str = Result.map (Fun.const str) (Base64.decode ~pad:false str) in
+  let seed = Arg.conv (parser, Fmt.string) in
+  let open Arg in
+  required
+  & opt (some seed) None
+  & info [ "cert-seed" ] ~doc ~docs:docs_cert ~docv:"SEED"
+
+let cert_hostnames =
+  let doc =
+    "An additional hostname for the TLS certificate (such as the name of the \
+     MX). The certificate always contains the domain of the SMTP server."
+  in
+  let parser str =
+    let ( let* ) = Result.bind in
+    let* domain_name = Domain_name.of_string str in
+    let* _ = Domain_name.host domain_name in
+    Ok domain_name
+  in
+  let hostname = Arg.conv (parser, Domain_name.pp) in
+  let open Arg in
+  value
+  & opt_all hostname []
+  & info [ "cert-hostname" ] ~doc ~docs:docs_cert ~docv:"HOSTNAME"
+
+let setup_cert (sinfo, _) cert_dns dns_key seed additional_hostnames =
+  match (cert_dns, dns_key) with
+  | None, _ -> Ok (Self_signed seed)
+  | Some _, None -> error_msgf "--cert-dns requires --cert-dns-key"
+  | Some dns, Some key ->
+      let* hostname =
+        match sinfo.Ptt.domain with
+        | Colombe.Domain.Domain vs ->
+            let* raw = Domain_name.of_strings vs in
+            Domain_name.host raw
+        | IPv4 ipv4 -> Ok (Ipaddr.V4.to_domain_name ipv4)
+        | IPv6 ipv6 -> Ok (Ipaddr.V6.to_domain_name ipv6)
+        | Extension _ ->
+            error_msgf "Impossible to launch a SMTP server with such domain: %a"
+              Colombe.Domain.pp sinfo.Ptt.domain
+      in
+      Ok (Dns { hostname; additional_hostnames; dns; key; seed })
+
+let setup_cert =
+  let open Term in
+  let term =
+    const setup_cert
+    $ Unik_cli.term_info
+    $ cert_dns
+    $ cert_dns_key
+    $ cert_seed
+    $ cert_hostnames
+  in
+  term_result term
+
+let docs_metrics = "METRICS"
+
+let metrics_ipv4 =
+  let doc =
+    "The IPv4 address (and its prefix) of the metrics network interface. If it \
+     is not specified, DHCP is used."
+  in
+  let cidr = Arg.conv (Ipaddr.V4.Prefix.of_string, Ipaddr.V4.Prefix.pp) in
+  let open Arg in
+  value
+  & opt (some cidr) None
+  & info [ "metrics-ipv4" ] ~doc ~docs:docs_metrics ~docv:"CIDR"
+
+let metrics_ipv4_gateway =
+  let doc = "The IPv4 gateway of the metrics network interface." in
+  let ipv4 = Arg.conv (Ipaddr.V4.of_string, Ipaddr.V4.pp) in
+  let open Arg in
+  value
+  & opt (some ipv4) None
+  & info [ "metrics-ipv4-gateway" ] ~doc ~docs:docs_metrics ~docv:"IPV4"
+
+let telegraf =
+  let doc =
+    "The address of the Telegraf service (socket_listener with the Influx \
+     format). If it is not specified, metrics are not reported."
+  in
+  let parser str = Ipaddr.with_port_of_string ~default:8094 str in
+  let pp ppf (ip, port) = Fmt.pf ppf "%a:%d" Ipaddr.pp ip port in
+  let addr = Arg.conv (parser, pp) in
+  let open Arg in
+  value
+  & opt (some addr) None
+  & info [ "telegraf" ] ~doc ~docs:docs_metrics ~docv:"IPADDR:PORT"
+
+let setup_metrics ipv4 gateway telegraf =
+  let cfg = Option.map (fun ipv4 -> (ipv4, gateway)) ipv4 in
+  (cfg, telegraf)
+
+let forward_to =
+  let doc =
+    "Delivers all outgoing emails to the given IP address instead of the mail \
+     exchange servers of the recipients (useful for tests)."
+  in
+  let open Arg in
+  value & opt (some ipaddr) None & info [ "forward-to" ] ~doc ~docv:"IPADDR"
+
+let setup_metrics =
+  Term.(const setup_metrics $ metrics_ipv4 $ metrics_ipv4_gateway $ telegraf)
 
 let term =
   let open Term in
   const run
-  $ setup_logs
-  $ Mnet_cli.setup
-  $ Ptt_cli.term_info
-  $ setup_resolution
-  $ setup_nameservers
+  $ Mnet_cli.setup_logs
+  $ Mnet_cli.setup "service"
+  $ Unik_cli.term_info
+  $ Mnet_dns_cli.setup ()
   $ forward_granted_for
-  $ mx_destination
-  $ submission_destination
-  $ with_arc
+  $ to_arc
+  $ to_dkim
+  $ setup_cert
+  $ submission_port
+  $ command
+  $ threshold
+  $ setup_metrics
+  $ forward_to
 
 let cmd =
-  let info = Cmd.info "elit" in
+  let info = Cmd.info "elit" ~doc:"Email relay unikernel" in
   Cmd.v info term
 
 let () = Cmd.(exit @@ eval cmd)
