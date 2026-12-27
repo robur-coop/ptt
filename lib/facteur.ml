@@ -37,32 +37,21 @@ let mxs (Ptt.Resolver { dns; getmxbyname; gethostbyname }) = function
         error_msgf "No SMTP server affiliated to %a" Domain_name.pp domain_name
       else Ok mxs
 
-let lines : (string, string) Flux.flow =
-  let flow (Flux.Sink k) =
-    let init () = (k.init (), "") in
-    let push (s, rest) str =
-      let str = if rest = "" then str else rest ^ str in
-      let rec go s off =
-        match String.index_from_opt str off '\n' with
-        | Some idx when not (k.full s) ->
-            let s = k.push s (String.sub str off (idx - off + 1)) in
-            go s (idx + 1)
-        | _ -> (s, String.sub str off (String.length str - off))
-      in
-      go s 0
-    in
-    let full (s, _) = k.full s in
-    let stop (s, rest) =
-      let s = if rest <> "" && not (k.full s) then k.push s rest else s in
-      k.stop s
-    in
-    Flux.Sink { init; push; full; stop }
-  in
-  { Flux.flow }
+type email = (string * int * int) Flux.stream Seq.t
 
-let chunks stream =
+let of_streams seq =
   let fn str = (str, 0, String.length str) in
-  Flux.Stream.map fn (Flux.Stream.via lines stream)
+  Seq.map (Flux.Stream.map fn) seq
+
+let of_string str =
+  let len = String.length str in
+  let pull off =
+    if off >= len then None
+    else
+      let stop = Int.min len (off + 0x3fff) in
+      Some ((str, off, stop - off), stop)
+  in
+  Seq.forever @@ fun () -> Flux.Stream.from (Flux.Source.unfold 0 pull)
 
 let sendmail t info resolver (from, ({ Aggregate.domain; locals } as a)) seq =
   Cattery.use t.pool @@ fun (decoder, encoder, queue) ->
@@ -97,12 +86,10 @@ let sendmail t info resolver (from, ({ Aggregate.domain; locals } as a)) seq =
           "Facteur.sendmail: the given sequence must be a Seq.forever sequence"
     | [ (_mx, ipaddrs) ], Some (stream, _) ->
         let destination = `Ips ipaddrs in
-        let stream = chunks stream in
         Msendmail.sendmail ~encoder ~decoder ~queue t.he ~destination
           ~domain:info.domain ?cfg:info.tls from recipients stream
     | (_mx, ipaddrs) :: mxs, Some (stream, seq) -> begin
         let destination = `Ips ipaddrs in
-        let stream = chunks stream in
         let result =
           Msendmail.sendmail ~encoder ~decoder ~queue t.he ~destination
             ~domain:info.domain ?cfg:info.tls from recipients stream
@@ -127,6 +114,12 @@ let pp_error ppf = function
   | #Sendmail_with_starttls.error as err ->
       Sendmail_with_starttls.pp_error ppf err
   | `Msg msg -> Fmt.string ppf msg
+
+let is_temporary : error -> bool = function
+  | `Msg _ | `Temporary_failure _ -> true
+  | `Protocol (`Unexpected_response (code, _)) -> code < 500
+  | `Protocol _ -> true
+  | _ -> false
 
 let domain_of_forward_path = function
   | Colombe.Forward_path.Forward_path { Colombe.Path.domain; _ } -> Some domain
@@ -165,7 +158,6 @@ let many t ~info resolver ~destination:domain txs seq =
       m "Try to send %d email(s) to %d Mail-eXchange server(s)"
         (List.length txs) (Mxs.cardinal mxs));
   let mxs = Mxs.bindings mxs in
-  let seq = Seq.map chunks seq in
   let rec go mxs =
     match mxs with
     | [] -> assert false
@@ -214,47 +206,6 @@ let many t ~info resolver ~destination:domain txs seq =
   in
   go mxs
 
-module By_domain = Map.Make (Colombe.Domain)
-
-let pp_tx ppf (rp, fp) =
-  Fmt.pf ppf "%a -> %a" Colombe.Reverse_path.pp rp Colombe.Forward_path.pp fp
-
-let pp_txs = Fmt.(list ~sep:(any ",") pp_tx)
-
-(* TODO(dinosaure): multiple [from] and multiple [recipients]. *)
-let broadcast t ~info resolver txs seq =
-  if txs = [] then invalid_arg "Facteur.broadcast: recipients must not be empty";
-  let by_domain =
-    let fn acc (sender, rcpt) =
-      match domain_of_forward_path rcpt with
-      | Some domain ->
-          let vs = By_domain.find_opt domain acc in
-          let vs = Option.value ~default:[] vs in
-          By_domain.add domain ((sender, rcpt) :: vs) acc
-      | None -> acc
-    in
-    List.fold_left fn By_domain.empty txs
-  in
-  let groups = By_domain.bindings by_domain in
-  let prms =
-    let fn (destination, txs) =
-      Miou.async @@ fun () ->
-      Log.debug (fun m ->
-          m "Send email to %a, %a" Colombe.Domain.pp destination pp_txs txs);
-      (destination, many t ~info resolver ~destination txs seq)
-    in
-    List.map fn groups
-  in
-  let results = Miou.await_all prms in
-  let fn = function
-    | Error _exn -> []
-    | Ok (_, Error _err) -> []
-    | Ok (destination, Ok results) ->
-        let fn (rp, fp, result) = (destination, rp, fp, result) in
-        List.map fn results
-  in
-  List.map fn results |> List.flatten
-
 let sendmail t ~info resolver ~from recipients seq =
   if recipients = [] then
     invalid_arg "Facteur.sendmail: recipients must not be empty";
@@ -268,17 +219,69 @@ let sendmail t ~info resolver ~from recipients seq =
   in
   let prms = List.map fn recipients in
   let results = Miou.await_all prms in
-  let fn = function
-    | Ok (recipients, Ok ()) ->
+  let fn recipients = function
+    | Ok (_, Ok ()) ->
         Log.debug (fun m -> m "Email sent to %a" Aggregate.pp recipients);
         None
-    | Ok (recipients, Error err) ->
+    | Ok (_, Error err) ->
         Log.err (fun m ->
             m "Impossible to send an email to %a: %a" Aggregate.pp recipients
               Msendmail.pp_error err);
         Some (recipients, err)
     | Error exn ->
-        Log.err (fun m -> m "Got an exception: %s" (Printexc.to_string exn));
-        None
+        let msg = Printexc.to_string exn in
+        Log.err (fun m ->
+            m "Got an exception for %a: %s" Aggregate.pp recipients msg);
+        Some (recipients, `Msg msg)
   in
-  List.filter_map fn results
+  List.filter_map Fun.id (List.map2 fn recipients results)
+
+module By_domain = Map.Make (Colombe.Domain)
+
+let rec split n = function
+  | [] -> []
+  | txs -> List.take n txs :: split n (List.drop n txs)
+
+let broadcast ?(max = 16) ?(transactions = 50) t ~info resolver txs seq =
+  let slots = Cattery.create max (Fun.const ()) in
+  let failed err (from, rcpt) = (from, rcpt, Error err) in
+  let without_domain, by_domain =
+    let fn (unknown, m) ((_, rcpt) as tx) =
+      match domain_of_forward_path rcpt with
+      | Some domain -> (unknown, By_domain.add_to_list domain tx m)
+      | None -> (tx :: unknown, m)
+    in
+    List.fold_left fn ([], By_domain.empty) txs
+  in
+  let groups =
+    let fn (destination, txs) =
+      List.map
+        (fun txs -> (destination, txs))
+        (split transactions (List.rev txs))
+    in
+    List.concat_map fn (By_domain.bindings by_domain)
+  in
+  let fn (destination, txs) =
+    Miou.async @@ fun () ->
+    Cattery.use slots @@ fun () ->
+    Log.debug (fun m ->
+        m "Send %d email(s) to %a" (List.length txs) Colombe.Domain.pp
+          destination);
+    many t ~info resolver ~destination txs seq
+  in
+  let results = Miou.await_all (List.map fn groups) in
+  let fn (destination, txs) result =
+    let error err =
+      Log.err (fun m ->
+          m "Impossible to send emails to %a: %a" Colombe.Domain.pp destination
+            pp_error err);
+      List.map (failed err) txs
+    in
+    match result with
+    | Ok (Ok results) -> results
+    | Ok (Error err) -> error err
+    | Error exn -> error (`Msg (Printexc.to_string exn))
+  in
+  let error = `Msg "Recipient without a domain" in
+  List.map (failed error) without_domain
+  @ List.concat (List.map2 fn groups results)

@@ -26,6 +26,28 @@ type error = [ `Msg of string | Sendmail_with_starttls.error ]
     SMTP/STARTTLS protocol error. *)
 
 val pp_error : error Fmt.t
+(** Pretty-printer for {!type:error}. *)
+
+val is_temporary : error -> bool
+(** [is_temporary err] is [true] if it makes sense to try to send the email
+    again later (the server is unreachable, it replied with a 4xx code, etc.).
+*)
+
+(** {1 Emails} *)
+
+type email = (string * int * int) Flux.stream Seq.t
+(** An email which can be sent several times: a delivery (or an attempt with
+    another MX) consumes one stream. Lines which start with a dot must {b not}
+    be escaped: it is done by [colombe]. *)
+
+val of_string : string -> email
+(** [of_string str] is the email [str]. It does not copy [str], regardless of
+    the number of deliveries: it should be preferred when the email is already
+    in memory. *)
+
+val of_streams : string Flux.stream Seq.t -> email
+(** [of_streams seq] is an email produced by [seq], which must be infinite (see
+    {!Seq.forever}). Each delivery can keep a copy of the whole email. *)
 
 (** {1 Sending functions} *)
 
@@ -35,16 +57,12 @@ val sendmail :
   -> Ptt.resolver
   -> from:Colombe.Reverse_path.t
   -> Colombe.Forward_path.t list
-  -> string Flux.stream Seq.t
+  -> email
   -> (Aggregate.destination * error) list
 (** [sendmail t ~info resolver ~from recipients email] sends [email] from [from]
     to [recipients]. Recipients are grouped by destination domain and each group
     is delivered concurrently via {!Miou.async}. The mail exchangers for each
     domain are resolved through [resolver] and tried in order of MX preference.
-
-    [email] is a {!Seq.t} of {!Flux.stream} values: each element of the sequence
-    is a replayable copy of the email body, consumed once per MX attempt (to
-    allow failover).
 
     Returns a list of [(destination, error)] pairs for each destination group
     that failed. An empty list means all deliveries succeeded.
@@ -57,7 +75,7 @@ val many :
   -> Ptt.resolver
   -> destination:Colombe.Domain.t
   -> (Colombe.Reverse_path.t * Colombe.Forward_path.t) list
-  -> string Flux.stream Seq.t
+  -> email
   -> ( (Colombe.Reverse_path.t * Colombe.Forward_path.t * (unit, error) result)
        list
      , error )
@@ -65,9 +83,6 @@ val many :
 (** [many t ~info resolver ~destination txs email] sends multiple transactions
     [txs] to the same [destination] domain within a single SMTP session. Each
     transaction is a [(from, recipients)] pair.
-
-    [email] is a sequence of streams — one stream per transaction is consumed
-    from it (via {!Seq.take}).
 
     Returns [Ok results] where each element indicates the success or failure of
     the corresponding transaction, or [Error _] if no MX server could be reached
@@ -79,25 +94,20 @@ val many :
 *)
 
 val broadcast :
-     t
+     ?max:int
+  -> ?transactions:int
+  -> t
   -> info:info
   -> Ptt.resolver
   -> (Colombe.Reverse_path.t * Colombe.Forward_path.t) list
-  -> string Flux.stream Seq.t
-  -> (Colombe.Domain.t
-     * Colombe.Reverse_path.t
-     * Colombe.Forward_path.t
-     * (unit, error) result)
+  -> email
+  -> (Colombe.Reverse_path.t * Colombe.Forward_path.t * (unit, error) result)
      list
-(** [broadcast t ~info resolver ~from recipients email] sends [email] from
-    [from] to [recipients], grouped by destination domain, with each domain
-    delivered concurrently. Unlike {!sendmail} which groups by
-    {!Aggregate.destination}, [broadcast] groups directly by
-    {!Colombe.Domain.t}.
+(** [broadcast t ~info resolver txs email] sends [email] for each transaction
+    [(from, recipient)] of [txs]. Transactions are grouped by destination
+    domain, see {!many}: a connection is used for at most [transactions] (50 by
+    default) transactions.
 
-    Returns a list of [(domain, error)] pairs for each domain where at least one
-    recipient delivery failed. An empty list means all deliveries succeeded.
-    Recipients with no extractable domain (e.g. [Postmaster]) are silently
-    dropped.
-
-    @raise Invalid_argument if [recipients] is empty. *)
+    Returns the result of {b every} transaction (the order is not specified). If
+    a connection fails, its remaining transactions are errors. An exception is
+    reported as an error too. *)
