@@ -254,8 +254,9 @@ module Relay = struct
         assert (Miou.Computation.try_return ic m);
         let t = SMTP.m_mail ctx in
         let* () = run Msendmail.tcp flow t in
-        let payload = SMTP.(Monad.recv ctx Value.Payload) in
-        let recv () = run Msendmail.tcp flow payload in
+        let recv () =
+          run Msendmail.tcp flow SMTP.(Monad.recv ctx Value.Payload)
+        in
         let v = receive ~size:info.size recv oc q in
         let t = SMTP.m_end v ctx in
         let* `Quit = run Msendmail.tcp flow t in
@@ -378,8 +379,9 @@ module Submission = struct
             assert (Miou.Computation.try_return ic (username, m));
             let t = SSMTP.m_mail ctx in
             let* () = run Msendmail.tls flow t in
-            let payload = SSMTP.(Monad.recv ctx Value.Payload) in
-            let recv () = run Msendmail.tls flow payload in
+            let recv () =
+              run Msendmail.tls flow SSMTP.(Monad.recv ctx Value.Payload)
+            in
             let v = receive ~size:info.size recv oc q in
             let t = SSMTP.m_end v ctx in
             let* `Quit = run Msendmail.tls flow t in
