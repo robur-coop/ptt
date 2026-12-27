@@ -65,16 +65,12 @@
   ptt.facteur
   mirage-crypto-rng-mkernel
   gmp
-  re
   mkernel
   mnet
   mnet-cli
   mnet-dns
   mnet-dns.cli
-  cmdliner
-  logs.fmt
-  logs.cli
-  fmt.cli)
+  cmdliner)
  (foreign_stubs
   (language c)
   (names manifest.nec)))
@@ -99,16 +95,12 @@
   mirage-crypto-rng-mkernel
   gmp
   mfat.bos
-  re
   mkernel
   mnet
   mnet-cli
   mnet-dns
   mnet-dns.cli
-  cmdliner
-  logs.fmt
-  logs.cli
-  fmt.cli)
+  cmdliner)
  (foreign_stubs
   (language c)
   (names manifest.lipap)))
