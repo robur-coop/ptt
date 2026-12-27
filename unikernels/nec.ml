@@ -207,6 +207,7 @@ let handler pool ~info:(sinfo, cinfo) client _dns resolver fd t =
             let s0 = Flux.Stream.from (Flux.Source.list [ str ]) in
             let s1 = Flux.Stream.from (from_bstr bstr) in
             let seq = Seq.forever @@ fun () -> Flux.Stream.concat s0 s1 in
+            let seq = Facteur.of_streams seq in
             let from = fst m.Ptt.from in
             let recipients = List.map fst m.Ptt.recipients in
             let errs =
@@ -249,6 +250,7 @@ let handler pool ~info:(sinfo, cinfo) client _dns resolver fd t =
             let s0 = Flux.Stream.from (Flux.Source.list [ str ]) in
             let s1 = Flux.Stream.from (from_bstr bstr) in
             let seq = Seq.forever @@ fun () -> Flux.Stream.concat s0 s1 in
+            let seq = Facteur.of_streams seq in
             let from = fst m.Ptt.from in
             let recipients = List.map fst m.Ptt.recipients in
             Logs.debug (fun m -> m "send signed email");
