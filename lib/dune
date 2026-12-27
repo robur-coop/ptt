@@ -23,6 +23,12 @@
  (libraries mnet-cli ptt ptt.facteur cmdliner))
 
 (library
+ (name utils)
+ (public_name ptt.utils)
+ (modules utils)
+ (libraries ptt flux bstr arc dmarc uspf cattery miou mnet-dns))
+
+(library
  (name mailto)
  (public_name ptt.mailto)
  (modules mailto)
@@ -37,6 +43,7 @@
   mirage-crypto-rng
   ptt.mailto
   ptt.bounces
+  ptt.utils
   lru
   uuidm
   hxd.string
