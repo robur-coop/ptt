@@ -112,16 +112,32 @@ let authenticator =
   & opt (some authenticator) None
   & info [ "a"; "auth"; "authenticator" ] ~doc ~docv:"AUTHENTICATOR"
 
-let setup_client_info domain authenticator =
+let timeout =
+  let doc =
+    "How long we wait (in seconds) for a SMTP server which does not respond. \
+     Then, the email is considered as not sent."
+  in
+  let parser str =
+    match int_of_string_opt str with
+    | Some n when n > 0 -> Ok (n * 1_000_000_000)
+    | _ -> error_msgf "Invalid timeout: %S" str
+  in
+  let pp ppf n = Fmt.int ppf (n / 1_000_000_000) in
+  let open Arg in
+  value
+  & opt (conv (parser, pp)) 300_000_000_000
+  & info [ "smtp-timeout" ] ~doc ~docv:"SECONDS"
+
+let setup_client_info domain authenticator timeout =
   let now = Fun.compose Option.some Mirage_ptime.now in
   let authenticator = Option.map (fun (fn, _) -> fn now) authenticator in
   let tls = tls_config None (* TODO *) authenticator in
   let tls = Result.get_ok tls in
-  { Facteur.domain; tls= Some tls }
+  { Facteur.domain; tls= Some tls; timeout= Some timeout }
 
 let term_client_info =
   let open Term in
-  const setup_client_info $ domain $ authenticator
+  const setup_client_info $ domain $ authenticator $ timeout
 
 let setup_info server_info client_info = (server_info, client_info)
 
