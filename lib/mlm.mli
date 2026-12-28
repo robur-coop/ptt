@@ -21,7 +21,8 @@ val domain : t -> Colombe.Domain.t
 val subscribers : t -> Colombe.Path.t list
 val add_moderator : t -> Colombe.Path.t -> t
 val add_subscriber : t -> Colombe.Path.t -> t
-val with_subscribers : t -> Colombe.Path.t list -> t
+val remove_subscriber : t -> Colombe.Path.t -> t
+val forget_subscription : t -> from:Colombe.Reverse_path.t -> unit
 val with_moderators : t -> Colombe.Path.t list -> t
 val moderators : t -> Colombe.Path.t list
 val save : t -> unit
@@ -43,6 +44,7 @@ val outgoing :
 val incoming :
      t
   -> Bounces.t
+  -> authenticated:bool
   -> from:Colombe.Reverse_path.t
   -> rcpt:Colombe.Path.t
   -> Bstr.t
