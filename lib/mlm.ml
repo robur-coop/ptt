@@ -199,21 +199,6 @@ let make_new_from t ~from =
   let domain = Colombe_emile.of_domain t.domain in
   make ?name t.name domain
 
-let from_bstr ?(len = 0x7ff) bstr =
-  let open Flux in
-  let buf = Bytes.create len in
-  let init = Fun.const 0
-  and pull src_off =
-    let len = Int.min (Bstr.length bstr - src_off) (Bytes.length buf) in
-    if len = 0 then None
-    else begin
-      Bstr.blit_to_bytes bstr ~src_off buf ~dst_off:0 ~len;
-      let str = Bytes.sub_string buf 0 len in
-      Some (str, src_off + len)
-    end
-  and stop = Fun.const () in
-  Source { init; pull; stop }
-
 let to_unstrctrd unstructured =
   let fold acc = function #Unstrctrd.elt as elt -> elt :: acc | _ -> acc in
   let unstrctrd = List.fold_left fold [] unstructured in
@@ -276,7 +261,7 @@ let rewrite t ~from bstr =
     let hdrs = Seq.append hdrs (Seq.singleton "\r\n") in
     let src = Flux.Source.seq hdrs in
     let s0 = Flux.Stream.from src in
-    let s1 = Flux.Stream.from (from_bstr body) in
+    let s1 = Flux.Stream.from (Utils.from_bstr body) in
     Flux.Stream.concat s0 s1
   in
   Ok seq
