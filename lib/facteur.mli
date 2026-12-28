@@ -8,10 +8,15 @@ module Aggregate = Aggregate
 
 (** {1 Types} *)
 
-type info = { domain: Colombe.Domain.t; tls: Tls.Config.client option }
+type info = {
+    domain: Colombe.Domain.t
+  ; tls: Tls.Config.client option
+  ; timeout: int option
+}
 (** Sender information. [domain] is the domain announced during the SMTP [EHLO]
     handshake. [tls] is the optional TLS client configuration used for STARTTLS
-    negotiation. *)
+    negotiation. [timeout] is how long (in nanoseconds) we wait for a SMTP
+    server which does not respond. *)
 
 type buffers = bytes * bytes * (char, Bigarray.int8_unsigned_elt) Ke.Rke.t
 (** Internal buffers used for SMTP encoder, decoder, and queue. Managed through

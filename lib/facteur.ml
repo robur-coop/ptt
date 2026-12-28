@@ -3,7 +3,12 @@ let src = Logs.Src.create "facteur"
 module Log = (val Logs.src_log src : Logs.LOG)
 module Aggregate = Aggregate
 
-type info = { domain: Colombe.Domain.t; tls: Tls.Config.client option }
+type info = {
+    domain: Colombe.Domain.t
+  ; tls: Tls.Config.client option
+  ; timeout: int option
+}
+
 type buffers = bytes * bytes * (char, Bigarray.int8_unsigned_elt) Ke.Rke.t
 type t = { he: Mnet_happy_eyeballs.t; pool: buffers Cattery.t }
 
@@ -87,12 +92,14 @@ let sendmail t info resolver (from, ({ Aggregate.domain; locals } as a)) seq =
     | [ (_mx, ipaddrs) ], Some (stream, _) ->
         let destination = `Ips ipaddrs in
         Msendmail.sendmail ~encoder ~decoder ~queue t.he ~destination
-          ~domain:info.domain ?cfg:info.tls from recipients stream
+          ~domain:info.domain ?cfg:info.tls ?timeout:info.timeout from
+          recipients stream
     | (_mx, ipaddrs) :: mxs, Some (stream, seq) -> begin
         let destination = `Ips ipaddrs in
         let result =
           Msendmail.sendmail ~encoder ~decoder ~queue t.he ~destination
-            ~domain:info.domain ?cfg:info.tls from recipients stream
+            ~domain:info.domain ?cfg:info.tls ?timeout:info.timeout from
+            recipients stream
         in
         match result with
         | Ok _ as value ->
@@ -169,7 +176,7 @@ let many t ~info resolver ~destination:domain txs seq =
         let dst = `Ips ipaddrs in
         let* results =
           Msendmail.many ~encoder ~decoder ~queue t.he ~destination:dst
-            ~domain:info.domain ?cfg:info.tls txs seq
+            ~domain:info.domain ?cfg:info.tls ?timeout:info.timeout txs seq
         in
         let fn (rp, fp, result) =
           let fn err = (err :> error) in
@@ -185,7 +192,7 @@ let many t ~info resolver ~destination:domain txs seq =
         let dst = `Ips ipaddrs in
         let result =
           Msendmail.many ~encoder ~decoder ~queue t.he ~destination:dst
-            ~domain:info.domain ?cfg:info.tls txs seq
+            ~domain:info.domain ?cfg:info.tls ?timeout:info.timeout txs seq
         in
         match result with
         | Ok results ->
