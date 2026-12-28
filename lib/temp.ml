@@ -220,11 +220,44 @@ let retry (t : _ t) (messageID, ({ Value.from; recipient; attempt; _ } as entry)
   end;
   t.store t
 
-let rec launch t =
-  let fn entry =
-    try retry t entry
-    with Failure msg -> Log.err (fun m -> m "Unable to retry: %s" msg)
+let rec clean_up orphans =
+  match Miou.care orphans with
+  | Some None | None -> ()
+  | Some (Some prm) ->
+      let _ = Miou.await prm in
+      clean_up orphans
+
+module Domains = Map.Make (Colombe.Domain)
+
+let daemon t =
+  let slots = Cattery.create 8 (Fun.const ()) in
+  (* NOTE(dinosaure): we bound the memory usage. *)
+  let busy = ref Domains.empty in
+  (* NOTE(dinosaure): we avoid a duplicate task for the same domain. *)
+  let retry ((messageID, _) as entry) =
+    Cattery.use slots @@ fun () ->
+    try if Cache.mem messageID t.entries then retry t entry with
+    | Miou.Cancelled as exn -> raise exn
+    | exn -> Log.err (fun m -> m "Unable to retry: %s" (Printexc.to_string exn))
   in
-  List.iter fn (ready t);
-  Mkernel.sleep _1m;
-  launch t
+  let group acc ((_, { Value.recipient; _ }) as entry) =
+    Domains.add_to_list recipient.domain entry acc
+  in
+  let rec go orphans =
+    clean_up orphans;
+    let fn domain entries =
+      if not (Domains.mem domain !busy) then begin
+        busy := Domains.add domain () !busy;
+        let _ =
+          Miou.async ~orphans @@ fun () ->
+          List.iter retry entries;
+          busy := Domains.remove domain !busy
+        in
+        ()
+      end
+    in
+    Domains.iter fn (List.fold_left group Domains.empty (ready t));
+    Mkernel.sleep _1m;
+    go orphans
+  in
+  go (Miou.orphans ())

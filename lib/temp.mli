@@ -45,5 +45,10 @@ val add_new_failure :
   -> Colombe.Path.t
   -> string
   -> unit
+(** [add_new_failure ~counter ~from to email] adds the given [email] to our
+    temporary directory to resend it later. *)
 
-val launch : 'fs t -> unit
+val daemon : 'fs t -> unit
+(** [daemon t] creates a background task which retries to send emails available
+    into our temporary directory. These emails can be added via
+    {!val:add_new_failure} and a timer is armed to resend these emails. *)
