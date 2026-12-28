@@ -20,7 +20,19 @@
  (name ptt_cli)
  (public_name ptt.cli)
  (modules ptt_cli)
- (libraries mnet-cli ptt ptt.facteur cmdliner))
+ (enabled_if
+  (= %{context_name} "default"))
+ (libraries
+  logs.cli
+  logs.fmt
+  fmt.cli
+  fmt.tty
+  cmdliner
+  angstrom
+  colombe.emile
+  emile
+  fpath
+  ptime))
 
 (library
  (name utils)
