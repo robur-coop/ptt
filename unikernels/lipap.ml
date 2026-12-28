@@ -17,6 +17,7 @@ let msgf fmt = Fmt.kstr (fun msg -> `Msg msg) fmt
 let msg str = `Msg str
 let msg_to_failure = function Ok v -> v | Error (`Msg msg) -> failwith msg
 let error_msgf fmt = Fmt.kstr (fun msg -> Error (`Msg msg)) fmt
+let _5s = 5_000_000_000
 
 let msg_to_log ~msg:head = function
   | Ok v -> v
@@ -25,24 +26,13 @@ let msg_to_log ~msg:head = function
 let rng () = Mirage_crypto_rng_mkernel.initialize (module RNG)
 let rng = Mkernel.map rng Mkernel.[]
 
-exception Handler_failed
-
-let handler_failed =
-  let bt = Printexc.get_callstack 0 in
-  (Handler_failed, bt)
-
-type value = {
-    encoder: bytes
-  ; decoder: bytes
-  ; queue: (char, Bigarray.int8_unsigned_elt) Ke.Rke.t
-  ; contents: Bstr.t
-}
-
 type cfg = {
     forward: Ipaddr.t -> bool
-  ; pool: value Cattery.t
+  ; clients: Facteur.buffers Cattery.t
+  ; signers: Facteur.buffers Cattery.t
   ; dns: Mnet_dns.t
   ; client: Facteur.t
+  ; relay: Facteur.t
   ; mutable lists: Mlm.t S.t
   ; bounces: Bounces.t
   ; temp: Blk.t Mfat.t Temp.t
@@ -53,16 +43,23 @@ type cfg = {
 }
 
 let is_us domain info = Colombe.Domain.equal domain info.Ptt.domain
+let key name = String.lowercase_ascii name
+let find cfg name = S.find_opt name cfg.lists
 
 let is_for_an_existing_mailing_list fp info cfg =
   match fp with
-  | Colombe.Forward_path.Postmaster -> None
-  | Domain _ -> None
-  | Forward_path ({ local; domain; rest= [] } as path) when is_us domain info ->
-      let local = Colombe.Path.Encoder.local_to_string local in
-      let local = List.hd (String.split_on_char '-' local) in
-      let fn list = (list, path) in
-      Option.map fn (S.find_opt local cfg.lists)
+  | Colombe.Forward_path.Forward_path ({ local; domain; rest= [] } as path)
+    when is_us domain info ->
+      let local = key (Colombe.Path.Encoder.local_to_string local) in
+      let fn name _ acc =
+        let matches =
+          local = name || String.starts_with ~prefix:(name ^ "-") local
+        in
+        match acc with
+        | Some name' when String.length name' >= String.length name -> acc
+        | _ -> if matches then Some name else acc
+      in
+      Option.map (fun name -> (name, path)) (S.fold fn cfg.lists None)
   | _ -> None
 
 let is_admin fp info cfg =
@@ -70,37 +67,65 @@ let is_admin fp info cfg =
   | None, _ -> None
   | Some (_, rcpt), Colombe.Forward_path.Postmaster -> Some rcpt
   | Some (_, rcpt), Domain domain when is_us domain info -> Some rcpt
-  | Some (Some local', rcpt), Forward_path { local; domain; rest= [] } ->
-      let local = Colombe_emile.of_local local in
-      if is_us domain info && Emile.equal_local local local' then Some rcpt
+  | Some (admin, rcpt), Forward_path { local; domain; rest= [] }
+    when is_us domain info ->
+      let local = key (Colombe.Path.Encoder.local_to_string local) in
+      let is_for admin = key (Mlm.local_to_string admin) = local in
+      if local = "postmaster" || Option.fold ~none:false ~some:is_for admin then
+        Some rcpt
       else None
   | _ -> None
 
 module Incoming = struct
-  let send_locally client ~info ?aresults lst ipaddr outgoing =
-    let resolver = static ipaddr in
-    let fn lst { Mlm.sender; recipients; seq } =
+  let relay ~cfg ~info ~aresults ipaddr outgoing =
+    let fn { Mlm.sender= from; recipients; seq } =
       let with_aresults stream =
-        match aresults with
-        | None -> stream
-        | Some aresults ->
-            let aresults = Flux.Source.list [ aresults ] in
-            let aresults = Flux.Stream.from aresults in
-            Flux.Stream.concat aresults stream
+        let aresults = Flux.Source.list [ aresults ] in
+        Flux.Stream.concat (Flux.Stream.from aresults) stream
       in
-      let seq = Seq.map with_aresults seq in
-      let from = sender and rcpts = recipients in
-      let errs = Facteur.sendmail client ~info resolver ~from rcpts seq in
-      let fn (a, err) =
-        Logs.err (fun m ->
-            m "Impossible to send an email to %a: %a" Facteur.Aggregate.pp a
-              Facteur.pp_error err)
-      in
-      List.iter fn errs; lst
+      let seq = Facteur.of_streams (Seq.map with_aresults seq) in
+      Facteur.sendmail cfg.relay ~info (static ipaddr) ~from recipients seq = []
     in
-    List.fold_left fn lst outgoing
+    List.for_all Fun.id (List.map fn outgoing)
 
-  let handler ~cfg ~info:(sinfo, cinfo) peer m oc q v =
+  let is_forged (dmarc : Dmarc.Verify.info) =
+    match (dmarc.result, dmarc.policy, dmarc.spf) with
+    | `Pass, _, _ -> false
+    | `Fail, Some { applied= `Reject; _ }, _ -> true
+    | _, _, (`Fail | `Softfail) -> true
+    | _ -> false
+
+  let is_authenticated (dmarc : Dmarc.Verify.info) =
+    match dmarc.spf with `Pass _ -> true | _ -> false
+
+  let with_list ~cfg ~info ~from ~dmarc (arc_aresults, aresults) bstr
+      (name, rcpt) : verdict =
+    match find cfg name with
+    | None -> permanent
+    | Some lst -> (
+        let authenticated = is_authenticated dmarc in
+        match Mlm.incoming lst cfg.bounces ~authenticated ~from ~rcpt bstr with
+        | Ok (lst, forwards, notifications) ->
+            let notified =
+              relay ~cfg ~info ~aresults cfg.to_dkim notifications
+            in
+            if not notified then Mlm.forget_subscription lst ~from;
+            let forwarded =
+              relay ~cfg ~info ~aresults:arc_aresults cfg.to_arc forwards
+            in
+            if notified && forwarded then `Ok else temporary
+        | Error (`Msg msg) ->
+            Logs.err (fun m ->
+                m "Error during processing incoming email: %s" msg);
+            permanent)
+
+  let for_admin ~cfg ~info ~from arc_aresults bstr rcpt : verdict =
+    let seq = Seq.forever @@ fun () -> Flux.Stream.from (from_bstr bstr) in
+    let email = { Mlm.sender= from; recipients= [ rcpt ]; seq } in
+    if relay ~cfg ~info ~aresults:arc_aresults cfg.to_arc [ email ] then `Ok
+    else temporary
+
+  let handler ~cfg ~info:(sinfo, info) ~peer m stream : verdict =
     (* Here, we analyse the email (SPF, DKIM and DMARC validation) and then let
        our [Mlm] module handle the email according to the mailing lists. In all
        cases, an {ARC-,}Authentication-Results header is added.
@@ -110,234 +135,163 @@ module Incoming = struct
        list wants to create and send a new email). More generally, incoming
        emails are only intended for our local network.
 
-       If we are unable to parse the email or properly verify SPF, DKIM and
-       DMARC, we simply ignore the email. *)
+       The email is accepted only if our signers accepted what we want to send.
+    *)
     Logs.debug (fun m -> m "Analyze incoming emails from Internet");
-    assert (Miou.Computation.try_return oc `Ok);
-    let src = Flux.Source.bqueue q in
-    let stream = Flux.Stream.from src in
     let from = fst m.Ptt.from in
-    let rcpts, to_lists =
+    let admins, lists =
       let fn (fp, _) =
         match is_admin fp sinfo cfg with
+        | Some admin -> Some (Either.Left admin)
         | None ->
             Option.map Either.right
               (is_for_an_existing_mailing_list fp sinfo cfg)
-        | Some admin -> Some (Either.Left admin)
       in
-      let rcpts = List.filter_map fn m.Ptt.recipients in
-      List.partition_map Fun.id rcpts
+      List.partition_map Fun.id (List.filter_map fn m.Ptt.recipients)
     in
-    if List.is_empty rcpts = false || List.is_empty to_lists = false then begin
-      let ctx = Uspf.empty in
-      let ctx = Uspf.with_ip peer ctx in
-      let ctx =
-        let some v = Uspf.with_sender (`MAILFROM v) ctx in
-        Option.fold ~none:ctx ~some from
-      in
+    if admins = [] && lists = [] then permanent
+    else
       let into =
         let open Flux.Sink.Syntax in
-        let+ bstr = save_into v.contents
-        and+ dmarc = dmarc ~ctx cfg.dns
+        let+ bstr = to_bstr
+        and+ dmarc = dmarc ~ctx:(spf ~peer m) cfg.dns
         and+ hdrs = headers in
         (bstr, hdrs, dmarc)
       in
-      Logs.debug (fun m -> m "Consume incoming email");
-      let bstr, hdrs, dmarc = Flux.Stream.into into stream in
-      Logs.debug (fun m ->
-          let hash = Digestif.SHA256.digest_bigstring bstr in
-          m "Incoming email: %a" Digestif.SHA256.pp hash);
-      let with_list (arc_aresults, aresults) (lst, rcpt) =
-        match Mlm.incoming lst cfg.bounces ~from ~rcpt bstr with
-        | Ok (lst, outgoing0, outgoing1) ->
-            let info = cinfo in
-            let client = cfg.client in
-            let dst = cfg.to_dkim in
-            let lst = send_locally client ~info ~aresults lst dst outgoing1 in
-            let dst = cfg.to_arc in
-            let aresults = arc_aresults in
-            let lst = send_locally client ~info ~aresults lst dst outgoing0 in
-            Mlm.save lst
-        | Error (`Msg msg) ->
-            Logs.err (fun m ->
-                m "Error during processing incoming email: %s" msg)
-      in
-      let for_admin arc_aresults rcpt =
-        let seq =
-          Seq.forever @@ fun () ->
-          let arc_aresults = Flux.Source.list [ arc_aresults ] in
-          let arc_aresults = Flux.Stream.from arc_aresults in
-          let stream = Flux.Stream.from (from_bstr bstr) in
-          Flux.Stream.concat arc_aresults stream
-        in
-        let from = fst m.Ptt.from
-        and rcpts = [ rcpt ]
-        and info = cinfo
-        and client = cfg.client
-        and resolver = static cfg.to_arc in
-        let _errs = Facteur.sendmail client ~info resolver ~from rcpts seq in
-        ()
-      in
-      begin match (hdrs, dmarc) with
-      | Ok hdrs, Ok dmarc ->
+      match Flux.Stream.into into stream with
+      | _, _, Error (`Unexpected_response _ as err) ->
+          Logs.err (fun m -> m "DMARC error: %a" pp_error err);
+          temporary
+      | _, _, Error err ->
+          Logs.err (fun m -> m "DMARC error: %a" pp_error err);
+          permanent
+      | _, Error err, _ ->
+          Logs.err (fun m -> m "Invalid incoming email: %a" pp_error err);
+          permanent
+      | _, _, Ok dmarc when is_forged dmarc ->
+          Logs.warn (fun m ->
+              m "%a: %a is probably forged" Ipaddr.pp peer
+                Colombe.Reverse_path.pp from);
+          permanent
+      | bstr, Ok hdrs, Ok dmarc -> begin
           let receiver = receiver ~info:sinfo in
-          let arc_authentication_results =
+          let new_line = "\r\n" in
+          let to_string encoder = Prettym.to_string ~new_line encoder dmarc in
+          let arc_aresults =
             let uid = succ (last_arc_set hdrs) in
-            let encoder = Arc.Encoder.stamp_results ~receiver ~uid in
-            Prettym.to_string ~new_line:"\r\n" encoder dmarc
+            to_string (Arc.Encoder.stamp_results ~receiver ~uid)
           in
-          let authentication_results =
-            let encoder = aresults ~receiver in
-            Prettym.to_string ~new_line:"\r\n" encoder dmarc
-          in
-          let aresults = (arc_authentication_results, authentication_results) in
-          List.iter (with_list aresults) to_lists;
-          List.iter (for_admin arc_authentication_results) rcpts
-      | _, Error err -> Logs.err (fun m -> m "DMARC error: %a" pp_error err)
-      | Error err, _ ->
-          Logs.err (fun m -> m "Invalid incoming email: %a" pp_error err)
-      end
-    end
+          let aresults = (arc_aresults, to_string (aresults ~receiver)) in
+          let fn = with_list ~cfg ~info ~from ~dmarc aresults bstr in
+          let lists = List.map fn lists in
+          let fn = for_admin ~cfg ~info ~from arc_aresults bstr in
+          let admins = List.map fn admins in
+          let verdicts = lists @ admins in
+          match List.find_opt (( = ) temporary) verdicts with
+          | Some verdict -> verdict
+          | None -> if List.mem `Ok verdicts then `Ok else permanent end
 end
 
 module Outgoing = struct
-  let broadcast cfg client ~info resolver lst ~counter txs seq =
-    let fn { Mlm.sender; recipient } = (sender, recipient) in
-    let txs = List.map fn txs in
-    let results = Facteur.broadcast client ~info resolver txs seq in
-    let fn (_domain, rp, fp, result) =
-      match (result, rp, fp) with
-      | ( Error (`Temporary_failure `Error_processing)
-        , Some from
-        , Colombe.Forward_path.Forward_path fp ) ->
-          Logs.debug (fun m ->
-              m "Got a temporary failure for %a (possibly greylist)"
-                Colombe.Path.pp fp);
-          let[@warning "-8"] (Some (stream, _)) = Seq.uncons seq in
-          let str = Flux.Stream.into Flux.Sink.string stream in
-          Temp.add_new_failure cfg.temp ~counter ~from fp str;
+  let broadcast ~cfg ~info ~counter txs email =
+    let shared = Facteur.of_string email in
+    let results = Facteur.broadcast cfg.client ~info cfg.outgoing txs shared in
+    let fn (from, fp, result) =
+      match (result, from, fp) with
+      | Error err, Some from, Colombe.Forward_path.Forward_path rcpt
+        when Facteur.is_temporary err ->
+          Logs.warn (fun m -> m "%a will be retried later" Colombe.Path.pp rcpt);
+          Temp.add_new_failure cfg.temp ~counter ~from rcpt email;
           None
-      | Error err, _, Colombe.Forward_path.Forward_path fp ->
-          Logs.err (fun m ->
-              m "Impossible to send an email to %a: %a" Colombe.Path.pp fp
-                Facteur.pp_error err);
-          Bounces.failure_for cfg.bounces ~counter fp
-      | Ok (), _, Colombe.Forward_path.Forward_path fp ->
-          Bounces.success_for cfg.bounces ~counter fp;
-          None
+      | Error _, _, Forward_path rcpt -> Some (rcpt, `Failure)
+      | Ok (), _, Forward_path rcpt -> Some (rcpt, `Success)
       | _ -> None
     in
-    let to_delete = List.filter_map fn results in
-    let fn subscriber = List.exists (Colombe.Path.equal subscriber) to_delete in
-    let fn = Fun.negate fn in
-    let subscribers = List.filter fn (Mlm.subscribers lst) in
-    Mlm.with_subscribers lst subscribers
+    List.filter_map fn results
 
-  let handler ~cfg ~info:(sinfo, cinfo) resolver m oc q v =
-    assert (Miou.Computation.try_return oc `Ok);
-    let from = Flux.Source.bqueue q in
-    let stream = Flux.Stream.from from in
-    let mrcpts, rcpts =
+  let to_list ~cfg ~info ~from email (name, rcpt) =
+    match Option.map (Mlm.outgoing ~from ~rcpt) (find cfg name) with
+    | None -> ()
+    | Some (Error (`Msg msg)) ->
+        Logs.err (fun m ->
+            m "Error during processing incoming email (local network): %s" msg)
+    | Some (Ok (_, counter, txs)) -> (
+        let fn { Mlm.sender; recipient } = (sender, recipient) in
+        let results = broadcast ~cfg ~info ~counter (List.map fn txs) email in
+        let fn = function
+          | rcpt, `Failure -> Bounces.failure_for cfg.bounces ~counter rcpt
+          | rcpt, `Success ->
+              Bounces.success_for cfg.bounces ~counter rcpt;
+              None
+        in
+        match (List.filter_map fn results, find cfg name) with
+        | [], _ | _, None -> ()
+        | to_delete, Some lst ->
+            Mlm.save (List.fold_left Mlm.remove_subscriber lst to_delete))
+
+  let deliver ~cfg ~info:(sinfo, info) m email =
+    let from = fst m.Ptt.from in
+    let lists, rcpts =
       let fn (fp, _) =
         match is_for_an_existing_mailing_list fp sinfo cfg with
-        | Some (lst, fp) -> Either.Left (lst, fp)
-        | None -> Either.Right fp
+        | Some list -> Either.Left list
+        | None -> Either.Right (from, fp)
       in
       List.partition_map fn m.Ptt.recipients
     in
-    let bstr = Flux.Stream.into (save_into v.contents) stream in
-    let seq = Seq.forever @@ fun () -> Flux.Stream.from (from_bstr bstr) in
-    let from = fst m.Ptt.from in
-    let fn (lst, rcpt) =
-      match Mlm.outgoing lst ~from ~rcpt with
-      | Ok (lst, counter, txs) ->
-          let info = cinfo in
-          let client = cfg.client in
-          let lst = broadcast cfg client ~info resolver lst ~counter txs seq in
-          Mlm.save lst
-      | Error (`Msg msg) ->
+    let is_remote = function
+      | _, Colombe.Forward_path.Forward_path { domain; _ }
+        when not (is_us domain sinfo) ->
+          true
+      | _, fp ->
           Logs.err (fun m ->
-              m "Error during processing incoming email (local network): %s" msg)
+              m "Unknown recipient %a" Colombe.Forward_path.pp fp);
+          false
     in
-    List.iter fn mrcpts;
-    let info = cinfo in
-    let client = cfg.client in
-    let fn rcpt = (fst m.Ptt.from, rcpt) in
-    let txs = List.map fn rcpts in
-    let errs = Facteur.broadcast client ~info resolver txs seq in
-    let fn (_domain, _rp, fp, result) =
-      match result with
-      | Ok () -> ()
-      | Error err ->
-          Logs.err (fun m ->
-              m "Impossible to send an email to %a: %a" Colombe.Forward_path.pp
-                fp Facteur.pp_error err)
-    in
-    List.iter fn errs
+    List.iter (to_list ~cfg ~info ~from email) lists;
+    let rcpts = List.filter is_remote rcpts in
+    ignore (broadcast ~cfg ~info ~counter:0 rcpts email)
 end
 
-let resolver_according_to_peer ~cfg static flow =
-  let _, (peer, _) = Mnet.TCP.peers flow in
-  match cfg.forward peer with
-  | true -> cfg.outgoing
-  | false ->
-      let gethostbyname ipaddrs _ = Result.ok ipaddrs
-      and getmxbyname _ mail_exchange =
-        Ok (Dns.Rr_map.Mx_set.singleton { preference= 0; mail_exchange })
-      in
-      Ptt.Resolver { gethostbyname; getmxbyname; dns= [ static ] }
-
-let to_forward ~cfg flow =
-  let _, (peer, _) = Mnet.TCP.peers flow in
-  cfg.forward peer
-
 let handler ~cfg ~info:((sinfo, _) as info) fd =
-  Cattery.use cfg.pool @@ fun v ->
-  let forward = to_forward ~cfg fd in
-  (* NOTE(dinosaure): here, we use [to_arc] but we can also use [to_dkim]
-     but it does not really matter. *)
-  let resolver = resolver_according_to_peer ~cfg cfg.to_arc fd in
-  let _, (peer, port) = Mnet.TCP.peers fd in
-  let ic = Miou.Computation.create () in
-  let oc = Miou.Computation.create () in
-  let q = Flux.Bqueue.(create with_close) 0x7ff in
-  let prm0 =
-    Miou.async @@ fun () ->
-    let finally ic = assert (Miou.Computation.try_cancel ic handler_failed) in
-    let resource = Miou.Ownership.create ~finally ic in
-    Miou.Ownership.own resource;
-    let encoder = Fun.const v.encoder
-    and decoder = Fun.const v.decoder
-    and queue = Fun.const v.queue
+  let _, ((peer, _) as addr) = Mnet.TCP.peers fd in
+  let from_signer = cfg.forward peer in
+  let receive (encoder, decoder, queue) (ic, oc) q =
+    let encoder = Fun.const encoder
+    and decoder = Fun.const decoder
+    and queue = Fun.const queue
     and flow = Msendmail.flow_of_fd fd in
-    match
-      Ptt.Relay.handler ~encoder ~decoder ~queue ~info:sinfo resolver flow
-        (ic, oc) q
-    with
-    | Ok () ->
-        Logs.debug (fun m -> m "%a:%d terminated" Ipaddr.pp peer port);
-        Miou.Ownership.disown resource
-    | Error err ->
-        Miou.Ownership.release resource;
-        Logs.err (fun m ->
-            m "%a:%d finished with an error: %a" Ipaddr.pp peer port
-              Ptt.Relay.pp_error err)
+    let resolver = static cfg.to_arc in
+    (* NOTE(dinosaure): Our signers add few fields (like DKIM-Signature) to
+       emails that we already accepted. *)
+    let size = sinfo.Ptt.size + if from_signer then 0x10000 else 0 in
+    let info = { sinfo with Ptt.size } in
+    Ptt.Relay.handler ~encoder ~decoder ~queue ~info resolver flow (ic, oc) q
+    |> Result.map_error (Fmt.str "%a" Ptt.Relay.pp_error)
   in
-  let prm1 =
-    Miou.async @@ fun () ->
-    match Miou.Computation.await_exn ic with
-    | m when forward -> Outgoing.handler ~cfg ~info resolver m oc q v
-    | m -> Incoming.handler ~cfg ~info peer m oc q v
-    | exception Ptt.Recipients_unreachable ->
-        Logs.err (fun m -> m "Given recipients are unreachable")
-    | exception Ptt.Quit ->
-        Logs.debug (fun m ->
-            m "%a:%d without any operations" Ipaddr.pp peer port)
-    | exception Handler_failed -> Logs.err (fun m -> m "Relay handler failed")
-  in
-  let _ = Miou.await prm0 in
-  let () = Miou.await_exn prm1 in
-  Mnet.TCP.close fd
+  if from_signer then begin
+    (* NOTE(dinosaure): here, we retrieve first the email from the signer and,
+       only then, we try to deliver it (via [Outgoing.deliver]). If we try to
+       deliver the email (at the same time) when we receive it from our signer,
+       we can _lag_ our signer because it is _plumbed_ directly to how we
+       deliver the incoming email to Internet. The goal is to protect our
+       signer when we retrieve its email regardless the real destination (and
+       if we can send or not to the real destination). *)
+    let emails = Queue.create () in
+    let handler m stream =
+      let email = Flux.Stream.into to_string stream in
+      Queue.push (m, email) emails;
+      `Ok
+    in
+    serve ~pool:cfg.signers ~peer:addr receive handler;
+    Mnet.TCP.close fd;
+    Queue.iter (fun (m, email) -> Outgoing.deliver ~cfg ~info m email) emails
+  end
+  else begin
+    serve ~pool:cfg.clients ~peer:addr receive
+      (Incoming.handler ~cfg ~info ~peer);
+    Mnet.TCP.close fd
+  end
 
 let rec clean_up orphans =
   match Miou.care orphans with
@@ -345,8 +299,6 @@ let rec clean_up orphans =
   | Some (Some prm) ->
       let _ = Miou.await prm in
       clean_up orphans
-
-let _5s = 5_000_000_000
 
 let expired certs =
   let fn than cert =
@@ -371,9 +323,9 @@ let certificate tcp ~hostname ~key_seed = function
       in
       begin match result with
       | Ok _ as value -> value
-      | Error (`Msg msg) ->
-          error_msgf "Impossible to retrieve TLS certificate: %s" msg
-      | Error _ -> error_msgf "Impossible to retrieve TLS certificate"
+      | Error err ->
+          error_msgf "Impossible to retrieve TLS certificate: %a" Cert.pp_error
+            err
       end
 
 let server ~cfg ~info tcp ~hostname ~key_seed mode =
@@ -435,6 +387,14 @@ let server ~cfg ~info tcp ~hostname ~key_seed mode =
               Miou.await_exn signal;
               Miou.cancel server
           | `Clients fds ->
+              let handler fd =
+                try handler fd
+                with exn ->
+                  let _, (peer, port) = Mnet.TCP.peers fd in
+                  Logs.err (fun m ->
+                      m "%a:%d: %s" Ipaddr.pp peer port (Printexc.to_string exn));
+                  Mnet.TCP.close fd
+              in
               let fn fd =
                 let _, (peer, port) = Mnet.TCP.peers fd in
                 Logs.debug (fun m ->
@@ -475,7 +435,7 @@ let lists ~cfg ~info fs =
         let rec json = lazy (Mlm.json ~store ~domain:info.Ptt.domain name)
         and store t =
           update fs path json t |> msg_to_log ~msg:"lists";
-          cfg.lists <- S.add (Mlm.name t) t cfg.lists
+          cfg.lists <- S.add (key (Mlm.name t)) t cfg.lists
         in
         let json = Lazy.force json in
         Jsont_bytesrw.decode_string json contents |> Result.map_error msg
@@ -483,7 +443,7 @@ let lists ~cfg ~info fs =
       begin match result with
       | Ok t ->
           Logs.debug (fun m -> m "Add %s as a mailing list" name);
-          S.add name t acc
+          S.add (key name) t acc
       | Error (`Msg msg) ->
           Logs.warn (fun m -> m "Invalid mailing list %s: %s" name msg);
           acc
@@ -543,24 +503,16 @@ let run _ stack info nameservers forward_granted_for to_arc to_dkim cert admin
   let t = Mnet_dns.transport dns in
   let@ () = fun () -> Mnet_dns.Transport.kill t in
   let sinfo = fst info in
-  let pool =
-    Cattery.create 16 @@ fun () ->
+  let pool size =
+    Cattery.create size @@ fun () ->
     let encoder = Bytes.create 4096 in
     let decoder = Bytes.create 4096 in
     let queue = Ke.Rke.create Bigarray.char ~capacity:0x1000 in
-    let contents = Bstr.create sinfo.Ptt.size in
-    { encoder; decoder; queue; contents }
+    (encoder, decoder, queue)
   in
-  let client =
-    let pool =
-      Cattery.create 16 @@ fun () ->
-      let encoder = Bytes.create 4096 in
-      let decoder = Bytes.create 4096 in
-      let queue = Ke.Rke.create Bigarray.char ~capacity:0x1000 in
-      (encoder, decoder, queue)
-    in
-    { Facteur.he; pool }
-  in
+  let clients = pool 16 and signers = pool 8 in
+  let client = { Facteur.he; pool= pool 64 }
+  and relay = { Facteur.he; pool= pool 16 } in
   let forward ipaddr =
     let fn = Ipaddr.Prefix.mem ipaddr in
     List.exists fn forward_granted_for
@@ -575,16 +527,18 @@ let run _ stack info nameservers forward_granted_for to_arc to_dkim cert admin
     let resolver = outgoing in
     let temp = temp ~info:(snd info) client resolver fs bounces in
     let temp = msg_to_failure temp in
-    let tempd = Miou.async @@ fun () -> Temp.launch temp in
+    let tempd = Miou.async @@ fun () -> Temp.daemon temp in
     (temp, tempd)
   in
   let@ () = fun () -> Miou.cancel tempd in
   let cfg =
     {
       forward
-    ; pool
+    ; clients
+    ; signers
     ; dns
     ; client
+    ; relay
     ; lists= S.empty
     ; bounces
     ; temp
