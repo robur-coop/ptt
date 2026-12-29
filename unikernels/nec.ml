@@ -612,7 +612,7 @@ let run _ stack info nameservers destination cfg primary (verify, update) milter
       let queue = Ke.Rke.create Bigarray.char ~capacity:0x1000 in
       (encoder, decoder, queue)
     in
-    { Facteur.he; pool }
+    { Facteur.he; pool; pause= None }
   in
   let* t = get_domain_key_and_key (fst info) tcp primary cfg in
   let* () =
