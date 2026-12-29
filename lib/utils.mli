@@ -44,6 +44,7 @@ val receiver : info:Ptt.info -> Emile.domain
 val static : Ipaddr.t -> Ptt.resolver
 val resolver_from_dns : Mnet_dns.t -> Ptt.resolver
 val spf : peer:Ipaddr.t -> Ptt.email -> Uspf.ctx
+val is_forged : dmarc -> bool
 
 type verdict =
   [ `Ok | `Requested_action_not_taken of [ `Temporary | `Permanent ] ]

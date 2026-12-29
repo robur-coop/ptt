@@ -105,9 +105,12 @@ let _20MB = 20 * 1024 * 1024
 let _1m = 60_000_000_000
 let max_attempts = 8
 
-let next_attempt attempt =
+let next_attempt client { Colombe.Path.domain; _ } attempt =
   let span = Ptime.Span.of_int_s (900 * (1 lsl attempt)) in
-  Option.get (Ptime.add_span (Mirage_ptime.now ()) span)
+  let next = Option.get (Ptime.add_span (Mirage_ptime.now ()) span) in
+  match Facteur.paused_until client domain with
+  | Some until when Ptime.is_later until ~than:next -> until
+  | _ -> next
 
 let cache () =
   let entries = Cache.create 0x100 in
@@ -155,7 +158,7 @@ let messageID ?g t =
 
 let add_new_failure t ~counter ~from recipient str =
   let messageID = messageID t in
-  let send_at = next_attempt 0 in
+  let send_at = next_attempt t.client recipient 0 in
   let size = String.length str in
   let attempt = 0 in
   let entry =
@@ -188,8 +191,8 @@ let ready (t : _ t) =
   in
   Cache.fold fn [] t.entries
 
-let retry (t : _ t) (messageID, ({ Value.from; recipient; attempt; _ } as entry))
-    =
+let retry ~give_up (t : _ t)
+    (messageID, ({ Value.from; recipient; attempt; _ } as entry)) =
   let str = t.get t.fs messageID in
   let email = Facteur.of_string str in
   let rcpts = [ Colombe.Forward_path.Forward_path recipient ] in
@@ -205,7 +208,7 @@ let retry (t : _ t) (messageID, ({ Value.from; recipient; attempt; _ } as entry)
   | [] -> forget ()
   | (_, err) :: _ when Facteur.is_temporary err && attempt + 1 < max_attempts ->
       let attempt = attempt + 1 in
-      let send_at = next_attempt attempt in
+      let send_at = next_attempt t.client recipient attempt in
       Log.warn (fun m ->
           m "Unable to send an email to %a (retry at %a): %a" Colombe.Path.pp
             recipient (Ptime.pp_rfc3339 ()) send_at Facteur.pp_error err);
@@ -216,7 +219,8 @@ let retry (t : _ t) (messageID, ({ Value.from; recipient; attempt; _ } as entry)
             Facteur.pp_error err);
       Bounces.failure_for_without_deletion t.bounces ~counter:entry.counter
         recipient;
-      forget ()
+      forget ();
+      give_up ~counter:entry.counter ~from recipient err str
   end;
   t.store t
 
@@ -229,14 +233,22 @@ let rec clean_up orphans =
 
 module Domains = Map.Make (Colombe.Domain)
 
-let daemon t =
+type give_up =
+     counter:int
+  -> from:Colombe.Path.t
+  -> Colombe.Path.t
+  -> Facteur.error
+  -> string
+  -> unit
+
+let daemon ?(give_up = fun ~counter:_ ~from:_ _ _ _ -> ()) t =
   let slots = Cattery.create 8 (Fun.const ()) in
   (* NOTE(dinosaure): we bound the memory usage. *)
   let busy = ref Domains.empty in
   (* NOTE(dinosaure): we avoid a duplicate task for the same domain. *)
   let retry ((messageID, _) as entry) =
     Cattery.use slots @@ fun () ->
-    try if Cache.mem messageID t.entries then retry t entry with
+    try if Cache.mem messageID t.entries then retry ~give_up t entry with
     | Miou.Cancelled as exn -> raise exn
     | exn -> Log.err (fun m -> m "Unable to retry: %s" (Printexc.to_string exn))
   in

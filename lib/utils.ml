@@ -467,6 +467,13 @@ let spf ~peer m =
 type verdict =
   [ `Ok | `Requested_action_not_taken of [ `Temporary | `Permanent ] ]
 
+let is_forged (dmarc : dmarc) =
+  match (dmarc.result, dmarc.policy, dmarc.spf) with
+  | `Pass, _, _ -> false
+  | `Fail, Some { applied= `Reject; _ }, _ -> true
+  | _, _, (`Fail | `Softfail) -> true
+  | _ -> false
+
 let temporary : verdict = `Requested_action_not_taken `Temporary
 let permanent : verdict = `Requested_action_not_taken `Permanent
 

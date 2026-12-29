@@ -48,7 +48,12 @@ val add_new_failure :
 (** [add_new_failure ~counter ~from to email] adds the given [email] to our
     temporary directory to resend it later. *)
 
-val daemon : 'fs t -> unit
-(** [daemon t] creates a background task which retries to send emails available
-    into our temporary directory. These emails can be added via
-    {!val:add_new_failure} and a timer is armed to resend these emails. *)
+type give_up =
+     counter:int
+  -> from:Colombe.Path.t
+  -> Colombe.Path.t
+  -> Facteur.error
+  -> string
+  -> unit
+
+val daemon : ?give_up:give_up -> 'fs t -> unit
