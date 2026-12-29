@@ -56,6 +56,8 @@
   ptt.mailto
   ptt.bounces
   ptt.utils
+  digestif
+  eqaf
   lru
   uuidm
   hxd.string
