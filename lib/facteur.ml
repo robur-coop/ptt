@@ -2,6 +2,7 @@ let src = Logs.Src.create "facteur"
 
 module Log = (val Logs.src_log src : Logs.LOG)
 module Aggregate = Aggregate
+module Pause = Pause
 
 type info = {
     domain: Colombe.Domain.t
@@ -10,7 +11,12 @@ type info = {
 }
 
 type buffers = bytes * bytes * (char, Bigarray.int8_unsigned_elt) Ke.Rke.t
-type t = { he: Mnet_happy_eyeballs.t; pool: buffers Cattery.t }
+
+type t = {
+    he: Mnet_happy_eyeballs.t
+  ; pool: buffers Cattery.t
+  ; pause: Pause.t option
+}
 
 let ( let* ) = Result.bind
 let error_msgf fmt = Fmt.kstr (fun msg -> Error (`Msg msg)) fmt
@@ -58,20 +64,55 @@ let of_string str =
   in
   Seq.forever @@ fun () -> Flux.Stream.from (Flux.Source.unfold 0 pull)
 
+type error = [ `Msg of string | Sendmail_with_starttls.error ]
+
+let pp_error ppf = function
+  | #Sendmail_with_starttls.error as err ->
+      Sendmail_with_starttls.pp_error ppf err
+  | `Msg msg -> Fmt.string ppf msg
+
+let rate_limited = function
+  | `Protocol (`Unexpected_response (421, _)) -> true
+  | _ -> false
+
+let paused_until t domain =
+  let fn pause = Pause.until pause ~now:(Mirage_ptime.now ()) domain in
+  Option.bind t.pause fn
+
+let with_pause t domain fn =
+  match paused_until t domain with
+  | None -> fn ()
+  | Some until ->
+      error_msgf "%a asked us to wait until %a" Colombe.Domain.pp domain
+        (Ptime.pp_rfc3339 ()) until
+
+let update_pause t domain results =
+  let fn pause =
+    if
+      List.exists
+        (Result.fold ~ok:(Fun.const false) ~error:rate_limited)
+        results
+    then Pause.refused pause ~now:(Mirage_ptime.now ()) domain
+    else if List.exists Result.is_ok results then Pause.accepted pause domain
+  in
+  Option.iter fn t.pause
+
 let sendmail t info resolver (from, ({ Aggregate.domain; locals } as a)) seq =
+  let colombe_domain =
+    match domain with
+    | `Ipaddr (Ipaddr.V4 v4) -> Colombe.Domain.IPv4 v4
+    | `Ipaddr (Ipaddr.V6 v6) -> Colombe.Domain.IPv6 v6
+    | `Domain v -> Colombe.Domain.Domain (Domain_name.to_strings v)
+  in
   Cattery.use t.pool @@ fun (decoder, encoder, queue) ->
+  with_pause t colombe_domain @@ fun () ->
   let encoder = Fun.const encoder
   and decoder = Fun.const decoder
   and queue = Fun.const queue
   and recipients =
     let open Colombe in
     let open Forward_path in
-    let domain =
-      match domain with
-      | `Ipaddr (Ipaddr.V4 v4) -> Domain.IPv4 v4
-      | `Ipaddr (Ipaddr.V6 v6) -> Domain.IPv6 v6
-      | `Domain v -> Domain.Domain (Domain_name.to_strings v)
-    in
+    let domain = colombe_domain in
     let local_to_forward_path local =
       let local = List.map (function `Atom x -> x | `String x -> x) local in
       Forward_path { Path.local= `Dot_string local; domain; rest= [] }
@@ -105,6 +146,7 @@ let sendmail t info resolver (from, ({ Aggregate.domain; locals } as a)) seq =
         | Ok _ as value ->
             Log.debug (fun m -> m "Email sent to %a" Aggregate.pp a);
             value
+        | Error err when rate_limited err -> result
         | Error err ->
             Log.warn (fun m ->
                 m "Impossible to send an email to %a (%a): %a" Aggregate.pp a
@@ -113,14 +155,9 @@ let sendmail t info resolver (from, ({ Aggregate.domain; locals } as a)) seq =
             go seq mxs
       end
   in
-  go seq mxs
-
-type error = [ `Msg of string | Sendmail_with_starttls.error ]
-
-let pp_error ppf = function
-  | #Sendmail_with_starttls.error as err ->
-      Sendmail_with_starttls.pp_error ppf err
-  | `Msg msg -> Fmt.string ppf msg
+  let result = go seq mxs in
+  update_pause t colombe_domain [ result ];
+  result
 
 let is_temporary : error -> bool = function
   | `Msg _ | `Temporary_failure _ -> true
@@ -156,6 +193,7 @@ let many t ~info resolver ~destination:domain txs seq =
   in
   List.iter check_domain txs;
   Cattery.use t.pool @@ fun (decoder, encoder, queue) ->
+  with_pause t domain @@ fun () ->
   let encoder = Fun.const encoder
   and decoder = Fun.const decoder
   and queue = Fun.const queue in
@@ -202,6 +240,7 @@ let many t ~info resolver ~destination:domain txs seq =
               (rp, fp, result)
             in
             Ok (List.map fn results)
+        | Error err when rate_limited err -> Error (err :> error)
         | Error err ->
             Log.warn (fun m ->
                 m "Impossible to send an email to %a (%a): %a" Colombe.Domain.pp
@@ -211,7 +250,12 @@ let many t ~info resolver ~destination:domain txs seq =
             go mxs
       end
   in
-  go mxs
+  let result = go mxs in
+  begin match result with
+  | Ok results -> update_pause t domain (List.map (fun (_, _, r) -> r) results)
+  | Error _ as err -> update_pause t domain [ err ]
+  end;
+  result
 
 let sendmail t ~info resolver ~from recipients seq =
   if recipients = [] then

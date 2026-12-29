@@ -5,6 +5,7 @@
     failover across multiple mail exchangers ordered by preference. *)
 
 module Aggregate = Aggregate
+module Pause = Pause
 
 (** {1 Types} *)
 
@@ -22,9 +23,15 @@ type buffers = bytes * bytes * (char, Bigarray.int8_unsigned_elt) Ke.Rke.t
 (** Internal buffers used for SMTP encoder, decoder, and queue. Managed through
     a {!Cattery} pool to avoid repeated allocation. *)
 
-type t = { he: Mnet_happy_eyeballs.t; pool: buffers Cattery.t }
+type t = {
+    he: Mnet_happy_eyeballs.t
+  ; pool: buffers Cattery.t
+  ; pause: Pause.t option
+}
 (** The sending context. [he] is the Happy Eyeballs connection manager and
-    [pool] is a bounded pool of reusable {!buffers}. *)
+    [pool] is a bounded pool of reusable {!buffers}. [pause] permits to us to
+    delay some messages if we received a [421] (Rate Limit) code from the
+    destination domain. *)
 
 type error = [ `Msg of string | Sendmail_with_starttls.error ]
 (** The type of errors. Either a human-readable message or a lower-level
@@ -37,6 +44,10 @@ val is_temporary : error -> bool
 (** [is_temporary err] is [true] if it makes sense to try to send the email
     again later (the server is unreachable, it replied with a 4xx code, etc.).
 *)
+
+val paused_until : t -> Colombe.Domain.t -> Ptime.t option
+(** [paused_until t domain] is when we can send emails to [domain] again, if it
+    asked us to wait. *)
 
 (** {1 Emails} *)
 
