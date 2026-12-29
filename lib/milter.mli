@@ -44,4 +44,4 @@ val handler :
     the signer's decision on [oc] before answering the MTA.
 
     The optional [encoder]/[decoder]/[queue] arguments are accepted for symmetry
-    with {!Ptt.{Relay,Submission}.handler}. *)
+    with [Ptt.{Relay,Submission}.handler]. *)
