@@ -103,3 +103,18 @@
  (public_name ptt.srs)
  (modules srs)
  (libraries fmt ptime eqaf base64 digestif angstrom colombe))
+
+(library
+ (name report)
+ (public_name ptt.report)
+ (modules report)
+ (libraries
+  ptt
+  ptt.facteur
+  fmt
+  ohex
+  prettym
+  mrmime
+  mirage-ptime
+  mirage-crypto-rng
+  colombe))
