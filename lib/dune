@@ -7,8 +7,8 @@
 (library
  (name facteur)
  (public_name ptt.facteur)
- (modules facteur aggregate)
- (libraries ptt cattery dns colombe.emile emile msendmail))
+ (modules facteur aggregate pause)
+ (libraries ptt cattery dns colombe.emile emile msendmail ptime mirage-ptime))
 
 (library
  (name milter)
