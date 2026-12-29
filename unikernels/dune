@@ -16,6 +16,10 @@
  (modules cert)
  (libraries mnet mirage-ptime dns-certify))
 
+(library
+ (name unik_cli)
+ (modules unik_cli)
+ (libraries mnet-cli ptt ptt.facteur cmdliner))
 
 ; (executable
 ;  (name elit)
@@ -54,7 +58,7 @@
   ptt.utils
   ptt.dks
   ptt.ca
-  ptt.cli
+  unik_cli
   ptt
   ptt.milter
   ptt.facteur
@@ -79,9 +83,10 @@
   ptt.utils
   ptt.cert
   ptt.ca
-  ptt.cli
+  unik_cli
   ptt
   ptt.mlm
+  ptt.report
   ptt.facteur
   ptt.temp
   msendmail

@@ -26,6 +26,8 @@ let msg_to_log ~msg:head = function
 let rng () = Mirage_crypto_rng_mkernel.initialize (module RNG)
 let rng = Mkernel.map rng Mkernel.[]
 
+type report = { email: string; failures: (Colombe.Path.t * Facteur.error) list }
+
 type cfg = {
     forward: Ipaddr.t -> bool
   ; clients: Facteur.buffers Cattery.t
@@ -40,6 +42,7 @@ type cfg = {
   ; to_dkim: Ipaddr.t
   ; admin: (Emile.local option * Colombe.Forward_path.t) option
   ; outgoing: Ptt.resolver
+  ; reports: (string * int, report) Hashtbl.t
 }
 
 let is_us domain info = Colombe.Domain.equal domain info.Ptt.domain
@@ -76,6 +79,8 @@ let is_admin fp info cfg =
       else None
   | _ -> None
 
+let _1m = 60_000_000_000
+
 module Incoming = struct
   let relay ~cfg ~info ~aresults ipaddr outgoing =
     let fn { Mlm.sender= from; recipients; seq } =
@@ -87,13 +92,6 @@ module Incoming = struct
       Facteur.sendmail cfg.relay ~info (static ipaddr) ~from recipients seq = []
     in
     List.for_all Fun.id (List.map fn outgoing)
-
-  let is_forged (dmarc : Dmarc.Verify.info) =
-    match (dmarc.result, dmarc.policy, dmarc.spf) with
-    | `Pass, _, _ -> false
-    | `Fail, Some { applied= `Reject; _ }, _ -> true
-    | _, _, (`Fail | `Softfail) -> true
-    | _ -> false
 
   let is_authenticated (dmarc : Dmarc.Verify.info) =
     match dmarc.spf with `Pass _ -> true | _ -> false
@@ -189,7 +187,73 @@ module Incoming = struct
           let verdicts = lists @ admins in
           match List.find_opt (( = ) temporary) verdicts with
           | Some verdict -> verdict
-          | None -> if List.mem `Ok verdicts then `Ok else permanent end
+          | None -> if List.mem `Ok verdicts then `Ok else permanent
+        end
+end
+
+module Undelivered = struct
+  let send ~cfg ~info:(sinfo, info) to_ report =
+    let from = Some (Report.daemon sinfo.Ptt.domain) in
+    let rcpts = List.map (fun v -> Colombe.Forward_path.Forward_path v) to_ in
+    let seq = Facteur.of_string report in
+    match
+      Facteur.sendmail cfg.relay ~info (static cfg.to_dkim) ~from rcpts seq
+    with
+    | [] -> ()
+    | _ -> Logs.err (fun m -> m "Impossible to send a report")
+
+  let administrators ~cfg name =
+    match (cfg.admin, Option.bind name (find cfg)) with
+    | Some (_, Colombe.Forward_path.Forward_path admin), _ -> [ admin ]
+    | _, Some lst -> Mlm.moderators lst
+    | _, None -> []
+
+  let report ~cfg ~info ?name failures email =
+    match administrators ~cfg name with
+    | [] -> ()
+    | to_ when failures <> [] ->
+        send ~cfg ~info to_ (Report.craft ~info:(fst info) ~to_ failures email)
+    | _ -> ()
+
+  let is_report ~info:(sinfo, _) = function
+    | Some from ->
+        Colombe.Path.equal from (Report.daemon sinfo.Ptt.domain)
+    | None -> false
+
+  let single ~cfg ~info ~from ?name (rcpt, err) email =
+    if is_report ~info from
+    then Option.iter (send ~cfg ~info [ rcpt ]) (Report.shorten email)
+    else report ~cfg ~info ?name [ (rcpt, err) ] email
+
+  let give_up ~cfg ~info ~counter ~from rcpt err email =
+    let fp = Colombe.Forward_path.Forward_path from in
+    let local = Colombe.Path.Encoder.local_to_string from.local in
+    let is_a_post name = not (String.equal (key local) (key name)) in
+    match is_for_an_existing_mailing_list fp (fst info) cfg with
+    | Some (name, _) when is_a_post name ->
+        let key = (name, counter) in
+        let report =
+          match Hashtbl.find_opt cfg.reports key with
+          | Some t -> { t with failures= (rcpt, err) :: t.failures }
+          | None -> { email; failures= [ (rcpt, err) ] }
+        in
+        Hashtbl.replace cfg.reports key report
+    | list ->
+        let name = Option.map fst list in
+        single ~cfg ~info ~from:(Some from) ?name (rcpt, err) email
+
+  let rec daemon ~cfg ~info =
+    Mkernel.sleep _1m;
+    let reports = Hashtbl.fold (fun k v acc -> (k, v) :: acc) cfg.reports [] in
+    Hashtbl.reset cfg.reports;
+    let fn ((name, _), { email; failures }) =
+      try report ~cfg ~info ~name failures email with
+      | Miou.Cancelled as exn -> raise exn
+      | exn ->
+          Logs.err (fun m ->
+              m "Impossible to send a report: %s" (Printexc.to_string exn))
+    in
+    List.iter fn reports; daemon ~cfg ~info
 end
 
 module Outgoing = struct
@@ -203,11 +267,15 @@ module Outgoing = struct
           Logs.warn (fun m -> m "%a will be retried later" Colombe.Path.pp rcpt);
           Temp.add_new_failure cfg.temp ~counter ~from rcpt email;
           None
-      | Error _, _, Forward_path rcpt -> Some (rcpt, `Failure)
-      | Ok (), _, Forward_path rcpt -> Some (rcpt, `Success)
+      | Error err, _, Forward_path rcpt -> Some (rcpt, Error err)
+      | Ok (), _, Forward_path rcpt -> Some (rcpt, Ok ())
       | _ -> None
     in
     List.filter_map fn results
+
+  let failure = function
+    | rcpt, Error err -> Some (rcpt, err)
+    | _, Ok () -> None
 
   let to_list ~cfg ~info ~from email (name, rcpt) =
     match Option.map (Mlm.outgoing ~from ~rcpt) (find cfg name) with
@@ -215,21 +283,25 @@ module Outgoing = struct
     | Some (Error (`Msg msg)) ->
         Logs.err (fun m ->
             m "Error during processing incoming email (local network): %s" msg)
-    | Some (Ok (_, counter, txs)) -> (
+    | Some (Ok (_, counter, txs)) ->
         let fn { Mlm.sender; recipient } = (sender, recipient) in
-        let results = broadcast ~cfg ~info ~counter (List.map fn txs) email in
+        let txs = List.map fn txs in
+        let results = broadcast ~cfg ~info:(snd info) ~counter txs email in
+        let failures = List.filter_map failure results in
         let fn = function
-          | rcpt, `Failure -> Bounces.failure_for cfg.bounces ~counter rcpt
-          | rcpt, `Success ->
+          | rcpt, Error _ -> Bounces.failure_for cfg.bounces ~counter rcpt
+          | rcpt, Ok () ->
               Bounces.success_for cfg.bounces ~counter rcpt;
               None
         in
-        match (List.filter_map fn results, find cfg name) with
+        begin match (List.filter_map fn results, find cfg name) with
         | [], _ | _, None -> ()
         | to_delete, Some lst ->
-            Mlm.save (List.fold_left Mlm.remove_subscriber lst to_delete))
+            Mlm.save (List.fold_left Mlm.remove_subscriber lst to_delete)
+        end;
+        Undelivered.report ~cfg ~info ~name failures email
 
-  let deliver ~cfg ~info:(sinfo, info) m email =
+  let deliver ~cfg ~info:((sinfo, _) as info) m email =
     let from = fst m.Ptt.from in
     let lists, rcpts =
       let fn (fp, _) =
@@ -250,7 +322,14 @@ module Outgoing = struct
     in
     List.iter (to_list ~cfg ~info ~from email) lists;
     let rcpts = List.filter is_remote rcpts in
-    ignore (broadcast ~cfg ~info ~counter:0 rcpts email)
+    let results = broadcast ~cfg ~info:(snd info) ~counter:0 rcpts email in
+    let name =
+      let fn from = Colombe.Forward_path.Forward_path from in
+      let fn from = is_for_an_existing_mailing_list (fn from) sinfo cfg in
+      Option.map fst (Option.bind from fn)
+    in
+    let fn failure = Undelivered.single ~cfg ~info ~from ?name failure email in
+    List.iter fn (List.filter_map failure results)
 end
 
 let handler ~cfg ~info:((sinfo, _) as info) fd =
@@ -511,8 +590,9 @@ let run _ stack info nameservers forward_granted_for to_arc to_dkim cert admin
     (encoder, decoder, queue)
   in
   let clients = pool 16 and signers = pool 8 in
-  let client = { Facteur.he; pool= pool 64 }
-  and relay = { Facteur.he; pool= pool 16 } in
+  let pause = Facteur.Pause.create () in
+  let client = { Facteur.he; pool= pool 64; pause= Some pause }
+  and relay = { Facteur.he; pool= pool 16; pause= None } in
   let forward ipaddr =
     let fn = Ipaddr.Prefix.mem ipaddr in
     List.exists fn forward_granted_for
@@ -523,14 +603,8 @@ let run _ stack info nameservers forward_granted_for to_arc to_dkim cert admin
     | None -> resolver_from_dns dns
   in
   let bounces = bounces fs |> msg_to_failure in
-  let temp, tempd =
-    let resolver = outgoing in
-    let temp = temp ~info:(snd info) client resolver fs bounces in
-    let temp = msg_to_failure temp in
-    let tempd = Miou.async @@ fun () -> Temp.daemon temp in
-    (temp, tempd)
-  in
-  let@ () = fun () -> Miou.cancel tempd in
+  let temp = temp ~info:(snd info) client outgoing fs bounces in
+  let temp = msg_to_failure temp in
   let cfg =
     {
       forward
@@ -546,6 +620,7 @@ let run _ stack info nameservers forward_granted_for to_arc to_dkim cert admin
     ; to_dkim
     ; admin
     ; outgoing
+    ; reports= Hashtbl.create 0x7ff
     }
   in
   (* NOTE(dinosaure): we must create a [cfg] with an empty [lists]. It's a
@@ -565,6 +640,13 @@ let run _ stack info nameservers forward_granted_for to_arc to_dkim cert admin
         S.empty
   in
   cfg.lists <- lists;
+  let tempd =
+    let give_up = Undelivered.give_up ~cfg ~info in
+    Miou.async @@ fun () -> Temp.daemon ~give_up temp
+  in
+  let@ () = fun () -> Miou.cancel tempd in
+  let reportsd = Miou.async @@ fun () -> Undelivered.daemon ~cfg ~info in
+  let@ () = fun () -> Miou.cancel reportsd in
   server ~cfg ~info tcp ~hostname ~key_seed mode
 
 open Cmdliner
