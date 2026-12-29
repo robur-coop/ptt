@@ -95,3 +95,9 @@
  (modules temp)
  (public_name ptt.temp)
  (libraries ptt.facteur ptt.bounces duration))
+
+(library
+ (name srs)
+ (public_name ptt.srs)
+ (modules srs)
+ (libraries fmt ptime eqaf base64 digestif angstrom colombe))

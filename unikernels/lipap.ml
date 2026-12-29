@@ -18,6 +18,7 @@ let msg str = `Msg str
 let msg_to_failure = function Ok v -> v | Error (`Msg msg) -> failwith msg
 let error_msgf fmt = Fmt.kstr (fun msg -> Error (`Msg msg)) fmt
 let _5s = 5_000_000_000
+let _1m = 60_000_000_000
 
 let msg_to_log ~msg:head = function
   | Ok v -> v
@@ -43,6 +44,7 @@ type cfg = {
   ; admin: (Emile.local option * Colombe.Forward_path.t) option
   ; outgoing: Ptt.resolver
   ; reports: (string * int, report) Hashtbl.t
+  ; secret: string
 }
 
 let is_us domain info = Colombe.Domain.equal domain info.Ptt.domain
@@ -79,7 +81,19 @@ let is_admin fp info cfg =
       else None
   | _ -> None
 
-let _1m = 60_000_000_000
+let is_srs fp info cfg =
+  match fp with
+  | Colombe.Forward_path.Forward_path ({ domain; rest= []; _ } as path)
+    when is_us domain info && Srs.is_srs path -> begin
+      let now = Mirage_ptime.now () in
+      match Srs.decode ~secret:cfg.secret ~now path with
+      | Ok original -> Some (Colombe.Forward_path.Forward_path original)
+      | Error (`Msg msg) ->
+          Logs.warn (fun m ->
+              m "Invalid SRS address %a: %s" Colombe.Path.pp path msg);
+          None
+    end
+  | _ -> None
 
 module Incoming = struct
   let relay ~cfg ~info ~aresults ipaddr outgoing =
@@ -102,7 +116,10 @@ module Incoming = struct
     | None -> permanent
     | Some lst -> (
         let authenticated = is_authenticated dmarc in
-        match Mlm.incoming lst cfg.bounces ~authenticated ~from ~rcpt bstr with
+        let secret = cfg.secret in
+        match
+          Mlm.incoming lst cfg.bounces ~secret ~authenticated ~from ~rcpt bstr
+        with
         | Ok (lst, forwards, notifications) ->
             let notified =
               relay ~cfg ~info ~aresults cfg.to_dkim notifications
@@ -117,11 +134,17 @@ module Incoming = struct
                 m "Error during processing incoming email: %s" msg);
             permanent)
 
-  let for_admin ~cfg ~info ~from arc_aresults bstr rcpt : verdict =
+  let forward ~cfg ~info ~from arc_aresults bstr rcpt : verdict =
     let seq = Seq.forever @@ fun () -> Flux.Stream.from (from_bstr bstr) in
     let email = { Mlm.sender= from; recipients= [ rcpt ]; seq } in
     if relay ~cfg ~info ~aresults:arc_aresults cfg.to_arc [ email ] then `Ok
     else temporary
+
+  let srs ~cfg ~info:(sinfo : Ptt.info) = function
+    | Some path when not (is_us path.Colombe.Path.domain sinfo) ->
+        let now = Mirage_ptime.now () in
+        Some (Srs.encode ~secret:cfg.secret ~now sinfo.domain path)
+    | from -> from
 
   let handler ~cfg ~info:(sinfo, info) ~peer m stream : verdict =
     (* Here, we analyse the email (SPF, DKIM and DMARC validation) and then let
@@ -137,17 +160,18 @@ module Incoming = struct
     *)
     Logs.debug (fun m -> m "Analyze incoming emails from Internet");
     let from = fst m.Ptt.from in
-    let admins, lists =
+    let forwards, lists =
       let fn (fp, _) =
-        match is_admin fp sinfo cfg with
-        | Some admin -> Some (Either.Left admin)
-        | None ->
+        match (is_admin fp sinfo cfg, is_srs fp sinfo cfg) with
+        | Some admin, _ -> Some (Either.Left (srs ~cfg ~info:sinfo from, admin))
+        | None, Some original -> Some (Either.Left (None, original))
+        | None, None ->
             Option.map Either.right
               (is_for_an_existing_mailing_list fp sinfo cfg)
       in
       List.partition_map Fun.id (List.filter_map fn m.Ptt.recipients)
     in
-    if admins = [] && lists = [] then permanent
+    if forwards = [] && lists = [] then permanent
     else
       let into =
         let open Flux.Sink.Syntax in
@@ -182,9 +206,11 @@ module Incoming = struct
           let aresults = (arc_aresults, to_string (aresults ~receiver)) in
           let fn = with_list ~cfg ~info ~from ~dmarc aresults bstr in
           let lists = List.map fn lists in
-          let fn = for_admin ~cfg ~info ~from arc_aresults bstr in
-          let admins = List.map fn admins in
-          let verdicts = lists @ admins in
+          let fn (from, rcpt) =
+            forward ~cfg ~info ~from arc_aresults bstr rcpt
+          in
+          let forwards = List.map fn forwards in
+          let verdicts = lists @ forwards in
           match List.find_opt (( = ) temporary) verdicts with
           | Some verdict -> verdict
           | None -> if List.mem `Ok verdicts then `Ok else permanent
@@ -216,13 +242,12 @@ module Undelivered = struct
     | _ -> ()
 
   let is_report ~info:(sinfo, _) = function
-    | Some from ->
-        Colombe.Path.equal from (Report.daemon sinfo.Ptt.domain)
+    | Some from -> Colombe.Path.equal from (Report.daemon sinfo.Ptt.domain)
     | None -> false
 
   let single ~cfg ~info ~from ?name (rcpt, err) email =
-    if is_report ~info from
-    then Option.iter (send ~cfg ~info [ rcpt ]) (Report.shorten email)
+    if is_report ~info from then
+      Option.iter (send ~cfg ~info [ rcpt ]) (Report.shorten email)
     else report ~cfg ~info ?name [ (rcpt, err) ] email
 
   let give_up ~cfg ~info ~counter ~from rcpt err email =
@@ -278,7 +303,8 @@ module Outgoing = struct
     | _, Ok () -> None
 
   let to_list ~cfg ~info ~from email (name, rcpt) =
-    match Option.map (Mlm.outgoing ~from ~rcpt) (find cfg name) with
+    let outgoing = Mlm.outgoing ~secret:cfg.secret ~from ~rcpt in
+    match Option.map outgoing (find cfg name) with
     | None -> ()
     | Some (Error (`Msg msg)) ->
         Logs.err (fun m ->
@@ -543,6 +569,16 @@ let bounces fs =
     Jsont_bytesrw.decode_string json contents |> Result.map_error msg
   else Ok (Bounces.create ~store ())
 
+let srs_key = Fpath.v "srs.key"
+
+let secret fs =
+  let* exists = Bos.exists fs srs_key in
+  if exists then Bos.File.read fs srs_key
+  else
+    let secret = Mirage_crypto_rng.generate 32 in
+    let* () = Bos.File.write fs srs_key secret in
+    Ok secret
+
 let temp_json = Fpath.v "temp.json"
 
 let temp ~info client resolver fs bounces =
@@ -603,6 +639,7 @@ let run _ stack info nameservers forward_granted_for to_arc to_dkim cert admin
     | None -> resolver_from_dns dns
   in
   let bounces = bounces fs |> msg_to_failure in
+  let secret = secret fs |> msg_to_failure in
   let temp = temp ~info:(snd info) client outgoing fs bounces in
   let temp = msg_to_failure temp in
   let cfg =
@@ -621,6 +658,7 @@ let run _ stack info nameservers forward_granted_for to_arc to_dkim cert admin
     ; admin
     ; outgoing
     ; reports= Hashtbl.create 0x7ff
+    ; secret
     }
   in
   (* NOTE(dinosaure): we must create a [cfg] with an empty [lists]. It's a
