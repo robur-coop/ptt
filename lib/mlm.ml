@@ -78,6 +78,12 @@ let decode_verp str =
   | _ -> assert false
 (* NOTE(dinosaure): impossible case, [String.split_on_char] returns always a non-empty list. *)
 
+let signature t ~secret ~counter verp =
+  let str = Fmt.str "%s:%d:%s" (name t) counter verp in
+  let str = String.lowercase_ascii str in
+  let hash = Digestif.SHA256.(to_hex (hmac_string ~key:secret str)) in
+  String.sub hash 0 8
+
 type outgoing = {
     sender: Colombe.Reverse_path.t
   ; recipients: Colombe.Forward_path.t list
@@ -300,11 +306,12 @@ let forward_incoming t ~from recipients bstr =
     rewrite_and_forward t ~from recipients bstr
   else Ok (t, [], [])
 
-let forward_outgoing t =
+let forward_outgoing t ~secret =
   let counter = t.counter in
   let fn subscriber =
     let verp = encode_verp subscriber in
-    let sender = address t (Fmt.str "return-%d-%s" counter verp) in
+    let hash = signature t ~secret ~counter verp in
+    let sender = address t (Fmt.str "return-%d-%s-%s" counter hash verp) in
     let recipient = Colombe.Forward_path.Forward_path subscriber in
     { sender= Some sender; recipient }
   in
@@ -451,13 +458,13 @@ let rec clean_up t =
       clean_up t
   | _ -> ()
 
-let outgoing t ~from ~rcpt:{ Colombe.Path.local; _ } =
+let outgoing t ~secret ~from ~rcpt:{ Colombe.Path.local; _ } =
   clean_up t;
   let local = Colombe.Path.Encoder.local_to_string local in
   let parts = String.split_on_char '-' local in
   let* rem = match_mailing_list t parts in
   begin match rem with
-  | [] -> forward_outgoing t
+  | [] -> forward_outgoing t ~secret
   | _ ->
       Log.warn (fun m ->
           m "Ignoring email from %a" Colombe.Reverse_path.pp from);
@@ -472,7 +479,7 @@ let as_moderator t ~from fn =
     error_msgf "%a is not authorized as a moderator for %a"
       Colombe.Reverse_path.pp from Emile.pp_mailbox (to_emile t)
 
-let incoming t bounces ~authenticated ~from
+let incoming t bounces ~secret ~authenticated ~from
     ~rcpt:({ Colombe.Path.local; _ } as rcpt) bstr =
   clean_up t;
   let local = Colombe.Path.Encoder.local_to_string local in
@@ -509,13 +516,18 @@ let incoming t bounces ~authenticated ~from
       as_moderator t ~from @@ fun () ->
       Pending_subscriptions.remove new_subscriber t.pending;
       t
-  | "return" :: counter :: rem ->
+  | "return" :: counter :: hash :: rem ->
       let verp = String.concat "-" rem in
-      let* forward_path = decode_verp verp in
       let* counter =
         let none = msgf "Invalid counter" in
         Option.to_result ~none (int_of_string_opt counter)
       in
+      let* () =
+        let hash' = signature t ~secret ~counter verp in
+        if Eqaf.equal (String.lowercase_ascii hash) hash' then Ok ()
+        else error_msgf "Invalid signature for a return address"
+      in
+      let* forward_path = decode_verp verp in
       Option.iter
         (Bounces.signaled_for bounces ~counter)
         (List.find_opt (Colombe.Path.equal forward_path) t.subscribers);

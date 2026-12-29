@@ -37,6 +37,7 @@ type tx = { sender: Colombe.Reverse_path.t; recipient: Colombe.Forward_path.t }
 
 val outgoing :
      t
+  -> secret:string
   -> from:Colombe.Reverse_path.t
   -> rcpt:Colombe.Path.t
   -> (t * int * tx list, [> `Msg of string ]) result
@@ -44,6 +45,7 @@ val outgoing :
 val incoming :
      t
   -> Bounces.t
+  -> secret:string
   -> authenticated:bool
   -> from:Colombe.Reverse_path.t
   -> rcpt:Colombe.Path.t
