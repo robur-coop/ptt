@@ -43,9 +43,20 @@ type t = {
   ; store: t -> unit
 }
 
+let name t = local_to_string t.name
+
 let to_emile t =
   let domain = Colombe_emile.of_domain t.domain in
   { Emile.name= None; local= t.name; domain= (domain, []) }
+
+let to_path t = Colombe_emile.to_path (to_emile t)
+
+let address t suffix =
+  let local = Fmt.str "%s-%s" (name t) suffix in
+  let local = `Dot_string (String.split_on_char '.' local) in
+  { Colombe.Path.local; domain= t.domain; rest= [] }
+
+let list_id t = Fmt.str "<%s.%a>" (name t) Colombe.Domain.pp t.domain
 
 (* Variable Envelope Return Path
 
@@ -66,6 +77,12 @@ let decode_verp str =
       Ok { Colombe.Path.local; domain; rest= [] }
   | _ -> assert false
 (* NOTE(dinosaure): impossible case, [String.split_on_char] returns always a non-empty list. *)
+
+let signature t ~secret ~counter verp =
+  let str = Fmt.str "%s:%d:%s" (name t) counter verp in
+  let str = String.lowercase_ascii str in
+  let hash = Digestif.SHA256.(to_hex (hmac_string ~key:secret str)) in
+  String.sub hash 0 8
 
 type outgoing = {
     sender: Colombe.Reverse_path.t
@@ -89,25 +106,21 @@ let make ~domain name =
 let is_moderator ~from t =
   match from with
   | None -> false
-  | Some path ->
-      let fn = Colombe.Path.equal path in
-      List.exists fn t.moderators
+  | Some path -> List.exists (Colombe.Path.equal path) t.moderators
 
-let is_subscriber t path =
-  let fn = Colombe.Path.equal path in
-  List.exists fn t.subscribers
+let is_subscriber t path = List.exists (Colombe.Path.equal path) t.subscribers
 
 let add_moderator t path =
-  let fn = Colombe.Path.equal path in
-  let fn = Fun.negate fn in
-  if List.exists fn t.moderators then t
+  if List.exists (Colombe.Path.equal path) t.moderators then t
   else { t with moderators= path :: t.moderators }
 
 let add_subscriber t path =
-  let fn = Colombe.Path.equal path in
-  let fn = Fun.negate fn in
-  if List.exists fn t.subscribers then t
+  if is_subscriber t path then t
   else { t with subscribers= path :: t.subscribers }
+
+let remove_subscriber t path =
+  let keep = Fun.negate (Colombe.Path.equal path) in
+  { t with subscribers= List.filter keep t.subscribers }
 
 let moderators { moderators; _ } = moderators
 
@@ -199,21 +212,6 @@ let make_new_from t ~from =
   let domain = Colombe_emile.of_domain t.domain in
   make ?name t.name domain
 
-let from_bstr ?(len = 0x7ff) bstr =
-  let open Flux in
-  let buf = Bytes.create len in
-  let init = Fun.const 0
-  and pull src_off =
-    let len = Int.min (Bstr.length bstr - src_off) (Bytes.length buf) in
-    if len = 0 then None
-    else begin
-      Bstr.blit_to_bytes bstr ~src_off buf ~dst_off:0 ~len;
-      let str = Bytes.sub_string buf 0 len in
-      Some (str, src_off + len)
-    end
-  and stop = Fun.const () in
-  Source { init; pull; stop }
-
 let to_unstrctrd unstructured =
   let fold acc = function #Unstrctrd.elt as elt -> elt :: acc | _ -> acc in
   let unstrctrd = List.fold_left fold [] unstructured in
@@ -235,12 +233,7 @@ let rewrite t ~from bstr =
           Header.add Field_name.reply_to v hdrs
   in
   let listID =
-    (* NOTE(dinosaure): [Colombe_emile.to_local] ensures that [t.name] is valid
-       through RFC 5321. Then, we encode it with what Colombe can give to us
-       (and use through the SMTP protocol). *)
-    let local = Colombe_emile.to_local t.name in
-    let local = Colombe.Path.Encoder.local_to_string local in
-    let str = Fmt.str "<%s.%a>\r\n" local Colombe.Domain.pp t.domain in
+    let str = list_id t ^ "\r\n" in
     let v = Unstrctrd.of_string str |> Result.get_ok |> snd in
     (Field.Unstructured, (v :> Unstructured.t))
   in
@@ -276,7 +269,7 @@ let rewrite t ~from bstr =
     let hdrs = Seq.append hdrs (Seq.singleton "\r\n") in
     let src = Flux.Source.seq hdrs in
     let s0 = Flux.Stream.from src in
-    let s1 = Flux.Stream.from (from_bstr body) in
+    let s1 = Flux.Stream.from (Utils.from_bstr body) in
     Flux.Stream.concat s0 s1
   in
   Ok seq
@@ -284,11 +277,6 @@ let rewrite t ~from bstr =
 let is_loop t bstr =
   let open Mrmime in
   let* hdrs, _ = parse bstr in
-  let our_listID =
-    let local = Colombe_emile.to_local t.name in
-    let local = Colombe.Path.Encoder.local_to_string local in
-    Fmt.str "<%s.%a>" local Colombe.Domain.pp t.domain
-  in
   let fields = Header.assoc (Field_name.v "List-Id") hdrs in
   let fn = function
     | Field.Field (_, Unstructured, v) ->
@@ -302,8 +290,7 @@ let is_loop t bstr =
     | _ -> None
   in
   let fields = List.filter_map fn fields in
-  let fn str = String.equal str our_listID in
-  Ok (List.exists fn fields)
+  Ok (List.exists (String.equal (list_id t)) fields)
 
 let rewrite_and_forward t ~from recipients bstr =
   let* seq = rewrite t ~from bstr in
@@ -319,16 +306,12 @@ let forward_incoming t ~from recipients bstr =
     rewrite_and_forward t ~from recipients bstr
   else Ok (t, [], [])
 
-let forward_outgoing t =
+let forward_outgoing t ~secret =
   let counter = t.counter in
   let fn subscriber =
     let verp = encode_verp subscriber in
-    let local = Colombe_emile.to_local t.name in
-    let local = Colombe.Path.Encoder.local_to_string local in
-    let local = Fmt.str "%s-return-%d-%s" local counter verp in
-    let local = String.split_on_char '.' local in
-    let local = `Dot_string local in
-    let sender = { Colombe.Path.local; domain= t.domain; rest= [] } in
+    let hash = signature t ~secret ~counter verp in
+    let sender = address t (Fmt.str "return-%d-%s-%s" counter hash verp) in
     let recipient = Colombe.Forward_path.Forward_path subscriber in
     { sender= Some sender; recipient }
   in
@@ -400,91 +383,64 @@ let subscribers t ~from =
   let subscribers = List.map fn t.subscribers in
   let body = "List of current subscribers:\r\n" :: subscribers in
   let seq = craft t ~subject ~dsts (String.concat "" body) in
-  let us = Colombe_emile.to_path (to_emile t) in
   let recipients =
     List.map (fun p -> Colombe.Forward_path.Forward_path p) dsts
   in
-  Ok (t, [], [ { sender= Some us; recipients; seq } ])
+  Ok (t, [], [ { sender= Some (to_path t); recipients; seq } ])
 
 let subscribe t ~from =
-  let already_subscriber =
-    let some = is_subscriber t in
-    Option.fold ~none:true ~some from
-  in
-  let already_pending =
-    let some p = Pending_subscriptions.mem p t.pending in
-    Option.fold ~none:true ~some from
-  in
-  if already_subscriber || already_pending then Ok (t, [], [])
-  else
-    let open Mrmime in
-    (* NOTE(dinosaure): let's craft a new email! *)
-    let subject =
-      let open Unstructured.Craft in
-      compile [ v "New subscription" ]
-    in
-    let dsts = t.moderators in
-    let to_accept =
-      let from = Option.get from in
-      let local =
-        Fmt.str "%s-subscribe-accept-%s" (local_to_string t.name)
-          (encode_verp from)
+  match from with
+  | None -> Ok (t, [], [])
+  | Some path
+    when is_subscriber t path || Pending_subscriptions.mem path t.pending ->
+      Ok (t, [], [])
+  | Some path ->
+      let open Mrmime in
+      (* NOTE(dinosaure): let's craft a new email! *)
+      let subject =
+        let open Unstructured.Craft in
+        compile [ v "New subscription" ]
       in
-      let local = String.split_on_char '.' local in
-      let local = `Dot_string local in
-      let path = { Colombe.Path.local; domain= t.domain; rest= [] } in
-      Colombe.Forward_path.Forward_path path
-    in
-    let to_reject =
-      let from = Option.get from in
-      let local =
-        Fmt.str "%s-subscribe-reject-%s" (local_to_string t.name)
-          (encode_verp from)
+      let to_ command =
+        let verp = encode_verp path in
+        let path = address t (Fmt.str "subscribe-%s-%s" command verp) in
+        Colombe.Forward_path.(Encoder.to_string (Forward_path path))
       in
-      let local = String.split_on_char '.' local in
-      let local = `Dot_string local in
-      let path = { Colombe.Path.local; domain= t.domain; rest= [] } in
-      Colombe.Forward_path.Forward_path path
-    in
-    let body =
-      Fmt.str
-        "A new person %s would like to subscribe to our mailing list %s.\r\n\
-         You can accept this person by sending an email to %s or reject \r\n\
-         this person by sending an email to %s.\r\n"
-        (Colombe.Reverse_path.Encoder.to_string from)
-        (Emile.to_string (to_emile t))
-        (Colombe.Forward_path.Encoder.to_string to_accept)
-        (Colombe.Forward_path.Encoder.to_string to_reject)
-    in
-    let seq = craft t ~subject ~dsts body in
-    let fn moderator =
-      let sender = to_emile t in
-      let sender = Colombe_emile.to_path sender in
-      let recipients = [ Colombe.Forward_path.Forward_path moderator ] in
-      { sender= Some sender; recipients; seq }
-    in
-    let ms = List.map fn dsts in
-    let fn from =
-      let now = Mirage_ptime.now () in
-      let expire_at = Ptime.add_span now _10d in
-      let expire_at = Option.get expire_at in
+      let body =
+        Fmt.str
+          "A new person %s would like to subscribe to our mailing list %s.\r\n\
+           You can accept this person by sending an email to %s or reject \r\n\
+           this person by sending an email to %s.\r\n"
+          (Colombe.Reverse_path.Encoder.to_string from)
+          (Emile.to_string (to_emile t))
+          (to_ "accept") (to_ "reject")
+      in
+      let seq = craft t ~subject ~dsts:t.moderators body in
+      let fn moderator =
+        let recipients = [ Colombe.Forward_path.Forward_path moderator ] in
+        { sender= Some (to_path t); recipients; seq }
+      in
+      let ms = List.map fn t.moderators in
+      let expire_at = Ptime.add_span (Mirage_ptime.now ()) _10d in
       (* NOTE(dinosaure): [Option.get] should be safe. *)
-      Pending_subscriptions.add from { expire_at } t.pending;
-      Pending_subscriptions.trim t.pending
-    in
-    Option.iter fn from;
-    Ok (t, [], ms)
+      let expire_at = Option.get expire_at in
+      Pending_subscriptions.add path { expire_at } t.pending;
+      Pending_subscriptions.trim t.pending;
+      Ok (t, [], ms)
+
+let forget_subscription t ~from =
+  let fn path = Pending_subscriptions.remove path t.pending in
+  Option.iter fn from
 
 let match_mailing_list t parts =
-  let name =
-    let local = Colombe_emile.to_local t.name in
-    let local = Colombe.Path.Encoder.local_to_string local in
-    String.split_on_char '-' local
-  in
+  let name = String.split_on_char '-' (name t) in
   let rec go name' parts' =
     match (name', parts') with
-    | [], rest -> Ok rest
-    | x :: name', y :: parts' when String.equal x y -> go name' parts'
+    | [], [] -> Ok []
+    | [], command :: rest -> Ok (String.lowercase_ascii command :: rest)
+    | x :: name', y :: parts'
+      when String.(equal (lowercase_ascii x) (lowercase_ascii y)) ->
+        go name' parts'
     | _ ->
         error_msgf
           "The receiver %s does not match the name of the mailing-list %a"
@@ -502,107 +458,90 @@ let rec clean_up t =
       clean_up t
   | _ -> ()
 
-let outgoing t ~from ~rcpt:{ Colombe.Path.local; _ } =
+let outgoing t ~secret ~from ~rcpt:{ Colombe.Path.local; _ } =
   clean_up t;
   let local = Colombe.Path.Encoder.local_to_string local in
   let parts = String.split_on_char '-' local in
   let* rem = match_mailing_list t parts in
   begin match rem with
-  | [] -> forward_outgoing t
+  | [] -> forward_outgoing t ~secret
   | _ ->
       Log.warn (fun m ->
           m "Ignoring email from %a" Colombe.Reverse_path.pp from);
       Ok (t, t.counter, [])
   end
 
-let incoming t bounces ~from ~rcpt:({ Colombe.Path.local; _ } as rcpt) bstr =
+let saved t = t.store t; t
+
+let as_moderator t ~from fn =
+  if is_moderator ~from t then Ok (fn (), [], [])
+  else
+    error_msgf "%a is not authorized as a moderator for %a"
+      Colombe.Reverse_path.pp from Emile.pp_mailbox (to_emile t)
+
+let incoming t bounces ~secret ~authenticated ~from
+    ~rcpt:({ Colombe.Path.local; _ } as rcpt) bstr =
   clean_up t;
   let local = Colombe.Path.Encoder.local_to_string local in
   let parts = String.split_on_char '-' local in
   let* rem = match_mailing_list t parts in
   begin match rem with
   | [] -> forward_incoming t ~from [ Forward_path rcpt ] bstr
+  | command :: _ when command <> "return" && not authenticated ->
+      error_msgf "Command %S from %a is not authenticated" command
+        Colombe.Reverse_path.pp from
   | [ "subscribe" ] -> subscribe t ~from
   | [ "subscribers" ] ->
       let none = false and some = is_subscriber t in
       if Option.fold ~none ~some from then subscribers t ~from
       else Ok (t, [], [])
-  | [ "unsubscribe" ] ->
-      let none = false and some = is_subscriber t in
-      if Option.fold ~none ~some from then begin
-        Log.debug (fun m ->
-            m "%a unsuscribes to %a" Colombe.Reverse_path.pp from
-              Emile.pp_mailbox (to_emile t));
-        let fn =
-          match from with
-          | None -> Fun.const false
-          | Some path -> Colombe.Path.equal path
-        in
-        let subscribers = List.filter (Fun.negate fn) t.subscribers in
-        let t = { t with subscribers } in
-        t.store t;
-        Ok (t, [], [])
-      end
-      else Ok (t, [], [])
+  | [ "unsubscribe" ] -> (
+      match from with
+      | Some path when is_subscriber t path ->
+          Log.debug (fun m ->
+              m "%a unsuscribes to %a" Colombe.Reverse_path.pp from
+                Emile.pp_mailbox (to_emile t));
+          Ok (saved (remove_subscriber t path), [], [])
+      | _ -> Ok (t, [], []))
   | "subscribe" :: "accept" :: rem ->
-      let verp = String.concat "-" rem in
-      let* new_subscriber = decode_verp verp in
-      if is_moderator ~from t then begin
-        Pending_subscriptions.remove new_subscriber t.pending;
-        Log.debug (fun m ->
-            m "New subscriber for %a: %a" Emile.pp_mailbox (to_emile t)
-              Colombe.Path.pp new_subscriber);
-        let t = { t with subscribers= new_subscriber :: t.subscribers } in
-        t.store t;
-        Ok (t, [], [])
-      end
-      else
-        error_msgf "%a is not authorized as a moderator for %a"
-          Colombe.Reverse_path.pp from Emile.pp_mailbox (to_emile t)
+      let* new_subscriber = decode_verp (String.concat "-" rem) in
+      as_moderator t ~from @@ fun () ->
+      Pending_subscriptions.remove new_subscriber t.pending;
+      Log.debug (fun m ->
+          m "New subscriber for %a: %a" Emile.pp_mailbox (to_emile t)
+            Colombe.Path.pp new_subscriber);
+      saved (add_subscriber t new_subscriber)
   | "subscribe" :: "reject" :: rem ->
+      let* new_subscriber = decode_verp (String.concat "-" rem) in
+      as_moderator t ~from @@ fun () ->
+      Pending_subscriptions.remove new_subscriber t.pending;
+      t
+  | "return" :: counter :: hash :: rem ->
       let verp = String.concat "-" rem in
-      let* new_subscriber = decode_verp verp in
-      if is_moderator ~from t then begin
-        Pending_subscriptions.remove new_subscriber t.pending;
-        Ok (t, [], [])
-      end
-      else
-        error_msgf "%a is not authorized as a moderator for %a"
-          Colombe.Reverse_path.pp from Emile.pp_mailbox (to_emile t)
-  | "return" :: counter :: rem ->
-      let verp = String.concat "-" rem in
-      let* forward_path = decode_verp verp in
       let* counter =
         let none = msgf "Invalid counter" in
         Option.to_result ~none (int_of_string_opt counter)
       in
-      if is_subscriber t forward_path then
-        Bounces.signaled_for bounces ~counter forward_path;
+      let* () =
+        let hash' = signature t ~secret ~counter verp in
+        if Eqaf.equal (String.lowercase_ascii hash) hash' then Ok ()
+        else error_msgf "Invalid signature for a return address"
+      in
+      let* forward_path = decode_verp verp in
+      Option.iter
+        (Bounces.signaled_for bounces ~counter)
+        (List.find_opt (Colombe.Path.equal forward_path) t.subscribers);
       Ok (t, [], [])
   | "remove" :: rem ->
-      let verp = String.concat "-" rem in
-      let* subscriber = decode_verp verp in
-      if is_moderator ~from t then begin
-        let fn = Colombe.Path.equal subscriber in
-        let fn = Fun.negate fn in
-        let subscribers = List.filter fn t.subscribers in
-        let t = { t with subscribers } in
-        t.store t;
-        Ok (t, [], [])
-      end
-      else
-        error_msgf "%a is not authorized as a moderator to remove %a into %a"
-          Colombe.Reverse_path.pp from Colombe.Path.pp subscriber
-          Emile.pp_mailbox (to_emile t)
+      let* subscriber = decode_verp (String.concat "-" rem) in
+      as_moderator t ~from @@ fun () -> saved (remove_subscriber t subscriber)
   | _ ->
       Log.warn (fun m ->
           m "Ignoring email from %a" Colombe.Reverse_path.pp from);
       Ok (t, [], [])
   end
 
-let name t = local_to_string t.name
 let domain t = t.domain
 let subscribers t = t.subscribers
-let with_subscribers t subscribers = { t with subscribers }
 let with_moderators t moderators = { t with moderators }
 let save t = t.store t

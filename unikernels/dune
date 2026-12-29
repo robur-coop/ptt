@@ -17,10 +17,9 @@
  (libraries mnet mirage-ptime dns-certify))
 
 (library
- (name utils)
- (public_name ptt.utils)
- (modules utils)
- (libraries ptt flux arc dmarc mnet-dns))
+ (name unik_cli)
+ (modules unik_cli)
+ (libraries mnet-cli ptt ptt.facteur cmdliner))
 
 ; (executable
 ;  (name elit)
@@ -59,22 +58,18 @@
   ptt.utils
   ptt.dks
   ptt.ca
-  ptt.cli
+  unik_cli
   ptt
   ptt.milter
   ptt.facteur
   mirage-crypto-rng-mkernel
   gmp
-  re
   mkernel
   mnet
   mnet-cli
   mnet-dns
   mnet-dns.cli
-  cmdliner
-  logs.fmt
-  logs.cli
-  fmt.cli)
+  cmdliner)
  (foreign_stubs
   (language c)
   (names manifest.nec)))
@@ -88,9 +83,11 @@
   ptt.utils
   ptt.cert
   ptt.ca
-  ptt.cli
+  unik_cli
   ptt
   ptt.mlm
+  ptt.srs
+  ptt.report
   ptt.facteur
   ptt.temp
   msendmail
@@ -99,16 +96,12 @@
   mirage-crypto-rng-mkernel
   gmp
   mfat.bos
-  re
   mkernel
   mnet
   mnet-cli
   mnet-dns
   mnet-dns.cli
-  cmdliner
-  logs.fmt
-  logs.cli
-  fmt.cli)
+  cmdliner)
  (foreign_stubs
   (language c)
   (names manifest.lipap)))

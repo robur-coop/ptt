@@ -7,8 +7,8 @@
 (library
  (name facteur)
  (public_name ptt.facteur)
- (modules facteur aggregate)
- (libraries ptt cattery dns colombe.emile emile msendmail))
+ (modules facteur aggregate pause)
+ (libraries ptt cattery dns colombe.emile emile msendmail ptime mirage-ptime))
 
 (library
  (name milter)
@@ -20,7 +20,25 @@
  (name ptt_cli)
  (public_name ptt.cli)
  (modules ptt_cli)
- (libraries mnet-cli ptt ptt.facteur cmdliner))
+ (enabled_if
+  (= %{context_name} "default"))
+ (libraries
+  logs.cli
+  logs.fmt
+  fmt.cli
+  fmt.tty
+  cmdliner
+  angstrom
+  colombe.emile
+  emile
+  fpath
+  ptime))
+
+(library
+ (name utils)
+ (public_name ptt.utils)
+ (modules utils)
+ (libraries ptt flux bstr arc dmarc uspf cattery miou mnet-dns))
 
 (library
  (name mailto)
@@ -37,6 +55,9 @@
   mirage-crypto-rng
   ptt.mailto
   ptt.bounces
+  ptt.utils
+  digestif
+  eqaf
   lru
   uuidm
   hxd.string
@@ -76,3 +97,24 @@
  (modules temp)
  (public_name ptt.temp)
  (libraries ptt.facteur ptt.bounces duration))
+
+(library
+ (name srs)
+ (public_name ptt.srs)
+ (modules srs)
+ (libraries fmt ptime eqaf base64 digestif angstrom colombe))
+
+(library
+ (name report)
+ (public_name ptt.report)
+ (modules report)
+ (libraries
+  ptt
+  ptt.facteur
+  fmt
+  ohex
+  prettym
+  mrmime
+  mirage-ptime
+  mirage-crypto-rng
+  colombe))

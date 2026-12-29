@@ -1,130 +1,152 @@
 open Cmdliner
 
 let error_msgf fmt = Fmt.kstr (fun msg -> Error (`Msg msg)) fmt
+let output_options = "OUTPUT OPTIONS"
+
+let verbosity =
+  let env = Cmd.Env.info "PTT_LOGS" in
+  Logs_cli.level ~docs:output_options ~env ()
+
+let renderer =
+  let env = Cmd.Env.info "PTT_FMT" in
+  Fmt_cli.style_renderer ~docs:output_options ~env ()
+
+let utf_8 =
+  let doc = "Allow binaries to emit UTF-8 characters." in
+  let env = Cmd.Env.info "PTT_UTF_8" in
+  Arg.(value & opt bool true & info [ "with-utf-8" ] ~doc ~env)
+
+let reporter ppf =
+  let report src level ~over k msgf =
+    let k _ = over (); k () in
+    let with_metadata header _tags k ppf fmt =
+      Fmt.kpf k ppf
+        ("[%a]%a[%a]: " ^^ fmt ^^ "\n%!")
+        Fmt.(styled `Cyan int)
+        (Stdlib.Domain.self () :> int)
+        Logs_fmt.pp_header (level, header)
+        Fmt.(styled `Magenta string)
+        (Logs.Src.name src)
+    in
+    msgf @@ fun ?header ?tags fmt -> with_metadata header tags k ppf fmt
+  in
+  { Logs.report }
+
+let setup_logs utf_8 style_renderer level =
+  Fmt_tty.setup_std_outputs ~utf_8 ?style_renderer ();
+  Logs.set_level level;
+  Logs.set_reporter (reporter Fmt.stderr);
+  Option.is_none level
+
+let setup_logs = Term.(const setup_logs $ utf_8 $ renderer $ verbosity)
 
 let domain =
   let parser = Colombe.Domain.of_string in
   let pp = Fmt.of_to_string Colombe.Domain.to_string in
   Arg.conv (parser, pp) ~docv:"DOMAIN"
 
-let zone =
-  let parser = Mrmime.Date.Zone.of_string in
-  let pp = Fmt.of_to_string Mrmime.Date.Zone.to_string in
-  Arg.conv (parser, pp) ~docv:"ZONE"
-
-let bytes_of_string s =
-  let s = String.trim s in
-  let len = String.length s in
-  let rec find_non_digit i =
-    if i >= len then i
-    else if s.[i] >= '0' && s.[i] <= '9' then find_non_digit (i + 1)
-    else i
-  in
-  let idx = find_non_digit 0 in
-  let number_str = String.sub s 0 idx |> String.trim in
-  let unit_str = String.sub s idx (len - idx) |> String.trim in
-  let ( let* ) = Option.bind in
-  let* number = int_of_string_opt number_str in
-  let* multiplier =
-    match String.lowercase_ascii unit_str with
-    | "" | "b" -> Some 1
-    | "kib" -> Some 1024
-    | "mib" -> Some (1024 * 1024)
-    | "gib" -> Some (1024 * 1024 * 1024)
-    | "tib" -> Some (1024 * 1024 * 1024 * 1024)
-    | _ -> None
-  in
-  Some (number * multiplier)
-
-let sizes = [| "B"; "KiB"; "MiB"; "GiB"; "TiB" |]
-
-let bytes_to_size = function
-  | 0 -> "0b"
-  | n ->
-      let n = float_of_int n in
-      let i = Float.floor (Float.log n /. Float.log 1024.) in
-      let r = n /. Float.pow 1024. i in
-      Fmt.str "%.0f%s" r sizes.(int_of_float i)
-
-let size =
-  let parser str =
-    match bytes_of_string str with
-    | Some n -> Ok n
-    | None -> error_msgf "Invalid size: %S" str
-  in
-  Arg.conv (parser, Fmt.(using bytes_to_size string)) ~docv:"BYTES"
-
 let domain =
   let doc = "The domain of the SMTP server." in
   let open Arg in
   required & opt (some domain) None & info [ "domain" ] ~doc ~docv:"DOMAIN"
 
-let ipaddr =
-  let v4 ipv4 = Ipaddr.V4 ipv4 in
-  Term.map Ipaddr.(Fun.compose v4 V4.Prefix.address) Mnet_cli.ipv4
-
-let zone =
-  let doc = "The time zone in which the SMTP server is located." in
-  let open Arg in
-  value & opt zone Mrmime.Date.Zone.GMT & info [ "timezone" ] ~doc ~docv:"ZONE"
-
-let size =
-  let doc = "The maximum size of emails that can be accepted in bytes." in
-  let open Arg in
-  value & opt size 10485760 (* 10MiB *) & info [ "limit" ] ~doc ~docv:"BYTES"
-
-let setup_server_info domain ipaddr zone size =
-  { Ptt.domain; ipaddr; zone; size; tls= None }
-
-let term_server_info =
-  let open Term in
-  const setup_server_info $ domain $ ipaddr $ zone $ size
-
-let authenticator : (X509.Authenticator.t, [ `Msg of string ]) result Lazy.t =
-  Lazy.from_fun Ca_certs_nss.authenticator
-
-let tls_config user's_tls_config user's_authenticator =
-  match user's_tls_config with
-  | Some cfg -> Ok cfg
-  | None ->
-      let ( let* ) = Result.bind in
-      let* authenticator =
-        match (Lazy.force authenticator, user's_authenticator) with
-        | Ok authenticator, None -> Ok authenticator
-        | _, Some authenticator -> Ok authenticator
-        | Error (`Msg msg), None -> Error (`Msg msg)
-      in
-      Tls.Config.client ~authenticator ()
-
-let authenticator =
+let email =
   let parser str =
-    match X509.Authenticator.of_string str with
-    | Ok authenticator -> Ok (authenticator, str)
-    | Error _ as err -> err
+    Result.map Colombe_emile.to_path (Emile.of_string str)
+    |> Result.map_error (fun err -> `Msg (Fmt.str "%a" Emile.pp_error err))
   in
-  let pp ppf (_, str) = Fmt.string ppf str in
-  Arg.conv ~docv:"AUTHENTICATOR" (parser, pp)
+  Arg.conv (parser, Colombe.Path.pp) ~docv:"EMAIL"
 
-let authenticator =
-  let doc = "The TLS authenticator used to verify TLS certificates." in
+let local_of_string str =
+  Angstrom.parse_string ~consume:All Colombe.Path.Decoder.local_part str
+  |> Result.map_error (fun _ ->
+      `Msg (Fmt.str "Invalid local-part (according RFC 5321): %S" str))
+
+let image ~doc check =
+  let parser str = Result.bind (Fpath.of_string str) (check str) in
   let open Arg in
-  value
-  & opt (some authenticator) None
-  & info [ "a"; "auth"; "authenticator" ] ~doc ~docv:"AUTHENTICATOR"
+  required
+  & pos 0 (some (conv (parser, Fpath.pp))) None
+  & info [] ~doc ~docv:"IMAGE"
 
-let setup_client_info domain authenticator =
-  let now = Fun.compose Option.some Mirage_ptime.now in
-  let authenticator = Option.map (fun (fn, _) -> fn now) authenticator in
-  let tls = tls_config None (* TODO *) authenticator in
-  let tls = Result.get_ok tls in
-  { Facteur.domain; tls= Some tls }
+let new_image =
+  image ~doc:"The FAT32 image used by the unikernel." @@ fun str filepath ->
+  if Sys.file_exists str then error_msgf "%s already exists" str
+  else Ok filepath
 
-let term_client_info =
-  let open Term in
-  const setup_client_info $ domain $ authenticator
+let image =
+  image ~doc:"The FAT32 image used by unikernels." @@ fun str filepath ->
+  if Sys.file_exists str && Sys.is_regular_file str then Ok filepath
+  else error_msgf "%s does not exist" str
 
-let setup_info server_info client_info = (server_info, client_info)
+let total_sectors =
+  let doc = "The total number of sectors (512 bytes per each)." in
+  let open Arg in
+  value & opt int 2048 & info [ "s"; "sectors" ] ~doc ~docv:"NUMBER"
 
-let term_info =
-  let open Term in
-  const setup_info $ term_server_info $ term_client_info
+let moderators =
+  let doc = "Moderators of the given mailing list." in
+  let open Arg in
+  non_empty & opt_all email [] & info [ "m"; "moderator" ] ~doc ~docv:"EMAIL"
+
+let moderator =
+  let doc = "The email of the moderator." in
+  let open Arg in
+  required & pos 2 (some email) None & info [] ~doc ~docv:"EMAIL"
+
+let subscribers =
+  let doc = "Subscribers of the given mailing list." in
+  let open Arg in
+  value & opt_all email [] & info [ "s"; "subscriber" ] ~doc ~docv:"EMAIL"
+
+let mailing_list =
+  let doc = "The name of the mailing list." in
+  let parser str = Result.map Colombe_emile.of_local (local_of_string str) in
+  let pp =
+    let to_string local =
+      Colombe.Path.Encoder.local_to_string (Colombe_emile.to_local local)
+    in
+    Fmt.using to_string Fmt.string
+  in
+  let open Arg in
+  required & pos 1 (some (conv (parser, pp))) None & info [] ~doc ~docv:"NAME"
+
+let account =
+  let doc = "The name of the account (the local part of the email address)." in
+  let parser str =
+    let str = String.lowercase_ascii str in
+    match local_of_string str with
+    | Ok _ when not (String.contains str '+') -> Ok str
+    | _ -> error_msgf "Invalid account name: %S" str
+  in
+  let open Arg in
+  required
+  & pos 1 (some (conv (parser, Fmt.string))) None
+  & info [] ~doc ~docv:"NAME"
+
+let targets =
+  let doc = "A real email address to which incoming emails are forwarded." in
+  let open Arg in
+  value & opt_all email [] & info [ "t"; "target" ] ~doc ~docv:"EMAIL"
+
+let max_ttl =
+  let doc = "The maximum lifetime of an ephemeral address (in days)." in
+  let days =
+    let open Arg in
+    value & opt int 30 & info [ "max-ttl" ] ~doc ~docv:"DAYS"
+  in
+  Term.map (fun n -> Ptime.Span.of_int_s (n * 86400)) days
+
+let corpus name ~of_ =
+  let doc =
+    Fmt.str
+      "A file (an email or a mbox) or a directory (such as a maildir) of %s."
+      of_
+  in
+  let open Arg in
+  value & opt_all file [] & info [ name ] ~doc ~docv:"PATH"
+
+let emails =
+  let doc = "Emails to classify (files, mboxes or directories)." in
+  let open Arg in
+  non_empty & pos_right 0 file [] & info [] ~doc ~docv:"PATH"

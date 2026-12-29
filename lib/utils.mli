@@ -33,11 +33,36 @@ val arc :
   -> [ `Verified of Arc.Verify.chain | `Unverified of Arc.Sign.user's_chain ]
   -> (string, (Arc.Sign.set, [> error ]) result) Flux.sink
 
+val to_string : (string, string) Flux.sink
+val to_bstr : (string, Bstr.t) Flux.sink
 val save_into : Bstr.t -> (string, Bstr.t) Flux.sink
-val from_bstr : ?len:int -> Bstr.t -> string Flux.source
+val from_bstr : Bstr.t -> string Flux.source
 val chain_from_headers : field list -> Arc.Sign.user's_chain
 val aresults : receiver:Emile.domain -> Prettym.ppf -> dmarc -> Prettym.ppf
 val last_arc_set : field list -> int
 val receiver : info:Ptt.info -> Emile.domain
 val static : Ipaddr.t -> Ptt.resolver
 val resolver_from_dns : Mnet_dns.t -> Ptt.resolver
+val spf : peer:Ipaddr.t -> Ptt.email -> Uspf.ctx
+val is_forged : dmarc -> bool
+
+type verdict =
+  [ `Ok | `Requested_action_not_taken of [ `Temporary | `Permanent ] ]
+
+val temporary : verdict
+val permanent : verdict
+
+type ('a, 'm) receive =
+     'a
+  -> 'm Miou.Computation.t * Ptt.oc
+  -> string Flux.Bqueue.c
+  -> (unit, string) result
+
+type 'm handler = 'm -> string Flux.stream -> verdict
+
+val serve :
+     pool:'a Cattery.t
+  -> peer:Ipaddr.t * int
+  -> ('a, 'm) receive
+  -> 'm handler
+  -> unit

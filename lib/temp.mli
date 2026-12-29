@@ -45,5 +45,15 @@ val add_new_failure :
   -> Colombe.Path.t
   -> string
   -> unit
+(** [add_new_failure ~counter ~from to email] adds the given [email] to our
+    temporary directory to resend it later. *)
 
-val launch : 'fs t -> unit
+type give_up =
+     counter:int
+  -> from:Colombe.Path.t
+  -> Colombe.Path.t
+  -> Facteur.error
+  -> string
+  -> unit
+
+val daemon : ?give_up:give_up -> 'fs t -> unit
